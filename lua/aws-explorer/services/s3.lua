@@ -419,4 +419,447 @@ function M.open(node, drawer)
   end
 end
 
+-- ============================================================================
+-- S3 CRUD Operations (Programmatic + Interactive Drawer Handlers)
+-- ============================================================================
+
+local function ensure_writable()
+  if state.context().read_only then
+    notify('Profile is read-only; write operation blocked', vim.log.levels.WARN)
+    return false
+  end
+  return true
+end
+
+local function parent_id_for_key(bucket, key)
+  local prefix = (key or ''):match('^(.*/)') or ''
+  if prefix ~= '' then
+    return 's3::prefix::' .. bucket .. '/' .. prefix
+  end
+  return 's3::bucket::' .. bucket
+end
+
+local function target_location(node)
+  if not node then
+    return nil, nil, nil
+  end
+  if node.kind == 'bucket' then
+    return node.bucket, '', node.id
+  elseif node.kind == 'prefix' then
+    return node.bucket, node.prefix or '', node.id
+  elseif node.kind == 'object' then
+    local prefix = (node.key or ''):match('^(.*/)') or ''
+    return node.bucket, prefix, parent_id_for_key(node.bucket, node.key)
+  end
+  return nil, nil, nil
+end
+
+---@param name string
+---@return boolean
+---@return string?
+function M.validate_bucket_name(name)
+  if type(name) ~= 'string' or #name < 3 or #name > 63 then
+    return false, 'Bucket name must be 3 to 63 characters'
+  end
+  if not name:match('^[a-z0-9][a-z0-9%.%-]*[a-z0-9]$') or name:find('..', 1, true) then
+    return false, 'Bucket name must use lowercase letters, digits, hyphens, or single dots'
+  end
+  return true
+end
+
+M.ops = {}
+
+function M.ops.create_bucket(name, cb)
+  local ok, reason = M.validate_bucket_name(name)
+  if not ok then
+    cb({ message = reason })
+    return
+  end
+  local args = { 's3api', 'create-bucket', '--bucket', name }
+  local region = state.context().region
+  if region and region ~= '' and region ~= 'us-east-1' then
+    vim.list_extend(args, { '--create-bucket-configuration', 'LocationConstraint=' .. region })
+  end
+  cli.run(args, cb)
+end
+
+function M.ops.create_object(bucket, key, cb)
+  cli.run({ 's3api', 'put-object', '--bucket', bucket, '--key', key }, cb)
+end
+
+function M.ops.upload(local_path, bucket, key_or_prefix, recursive, cb)
+  local uri = 's3://' .. bucket .. '/' .. key_or_prefix
+  local args = { 's3', 'cp', local_path, uri }
+  if recursive then
+    table.insert(args, '--recursive')
+  end
+  cli.run(args, { raw = true }, cb)
+end
+
+function M.ops.download(bucket, key_or_prefix, local_dest, recursive, cb)
+  local uri = key_or_prefix ~= '' and ('s3://' .. bucket .. '/' .. key_or_prefix) or ('s3://' .. bucket .. '/')
+  local args = { 's3', 'cp', uri, local_dest }
+  if recursive then
+    table.insert(args, '--recursive')
+  end
+  cli.run(args, { raw = true }, cb)
+end
+
+function M.ops.delete_object(bucket, key, cb)
+  cli.run({ 's3api', 'delete-object', '--bucket', bucket, '--key', key }, cb)
+end
+
+function M.ops.delete_prefix(bucket, prefix, cb)
+  cli.run({ 's3', 'rm', 's3://' .. bucket .. '/' .. prefix, '--recursive' }, { raw = true }, cb)
+end
+
+function M.ops.delete_bucket(bucket, force, cb)
+  local args = { 's3', 'rb', 's3://' .. bucket }
+  if force then
+    table.insert(args, '--force')
+  end
+  cli.run(args, { raw = true }, cb)
+end
+
+function M.ops.move(src_uri, dst_uri, recursive, cb)
+  local args = { 's3', 'mv', src_uri, dst_uri }
+  if recursive then
+    table.insert(args, '--recursive')
+  end
+  cli.run(args, { raw = true }, cb)
+end
+
+function M.ops.copy(src_uri, dst_uri, recursive, cb)
+  local args = { 's3', 'cp', src_uri, dst_uri }
+  if recursive then
+    table.insert(args, '--recursive')
+  end
+  cli.run(args, { raw = true }, cb)
+end
+
+function M.create(node, drawer)
+  if not ensure_writable() then
+    return
+  end
+
+  if node.kind == 'service' then
+    vim.ui.input({ prompt = 'New S3 bucket name: ' }, function(input)
+      local name = input and vim.trim(input) or ''
+      if name == '' then
+        return
+      end
+      M.ops.create_bucket(name, function(err)
+        if err then
+          notify(err.message, vim.log.levels.ERROR)
+          return
+        end
+        notify('Created bucket s3://' .. name)
+        drawer.refresh_node_id('s3::root')
+      end)
+    end)
+    return
+  end
+
+  local bucket, prefix, refresh_id = target_location(node)
+  if not bucket then
+    return
+  end
+
+  vim.ui.input({ prompt = ('New folder in s3://%s/%s: '):format(bucket, prefix) }, function(input)
+    local folder = input and vim.trim(input):gsub('^/+', ''):gsub('/+$', '') or ''
+    if folder == '' then
+      return
+    end
+    local key = prefix .. folder .. '/'
+    M.ops.create_object(bucket, key, function(err)
+      if err then
+        notify(err.message, vim.log.levels.ERROR)
+        return
+      end
+      notify(('Created folder s3://%s/%s'):format(bucket, key))
+      drawer.refresh_node_id(refresh_id)
+    end)
+  end)
+end
+
+function M.create_file(node, drawer)
+  if not ensure_writable() then
+    return
+  end
+  local bucket, prefix, refresh_id = target_location(node)
+  if not bucket then
+    notify('Select a bucket or folder to create a file in', vim.log.levels.WARN)
+    return
+  end
+
+  vim.ui.input({ prompt = ('New file in s3://%s/%s: '):format(bucket, prefix) }, function(input)
+    local rel = input and vim.trim(input):gsub('^/+', '') or ''
+    if rel == '' or rel:sub(-1) == '/' then
+      return
+    end
+    local key = prefix .. rel
+    M.ops.create_object(bucket, key, function(err)
+      if err then
+        notify(err.message, vim.log.levels.ERROR)
+        return
+      end
+      notify(('Created s3://%s/%s'):format(bucket, key))
+      drawer.refresh_node_id(refresh_id)
+      local base = key:match('([^/]+)$') or key
+      M.edit({ kind = 'object', bucket = bucket, key = key, name = base, size = 0 }, drawer)
+    end)
+  end)
+end
+
+function M.upload(node, drawer)
+  if not ensure_writable() then
+    return
+  end
+  local bucket, prefix, refresh_id = target_location(node)
+  if not bucket then
+    notify('Select a bucket or folder to upload into', vim.log.levels.WARN)
+    return
+  end
+
+  vim.ui.input({
+    prompt = ('Upload local path to s3://%s/%s: '):format(bucket, prefix),
+    completion = 'file',
+  }, function(input)
+    if not input or vim.trim(input) == '' then
+      return
+    end
+    local path = vim.fn.fnamemodify(vim.trim(input), ':p')
+    local is_dir = vim.fn.isdirectory(path) == 1
+    if not is_dir and vim.fn.filereadable(path) ~= 1 then
+      notify('Local path not found: ' .. path, vim.log.levels.ERROR)
+      return
+    end
+
+    local clean = path:gsub('/+$', '')
+    local base = vim.fn.fnamemodify(clean, ':t')
+    local dest_key = is_dir and (prefix .. base .. '/') or (prefix .. base)
+    notify(('Uploading %s -> s3://%s/%s ...'):format(base, bucket, dest_key))
+
+    M.ops.upload(clean, bucket, dest_key, is_dir, function(err)
+      if err then
+        notify(err.message, vim.log.levels.ERROR)
+        return
+      end
+      notify(('Uploaded s3://%s/%s'):format(bucket, dest_key))
+      drawer.refresh_node_id(refresh_id)
+    end)
+  end)
+end
+
+function M.download(node)
+  if node.kind ~= 'object' and node.kind ~= 'prefix' and node.kind ~= 'bucket' then
+    return
+  end
+  local default_dir = config.get().s3.download_dir or vim.fn.getcwd()
+  vim.ui.input({
+    prompt = ('Download %s to directory: '):format(s3_uri(node)),
+    default = default_dir,
+    completion = 'dir',
+  }, function(input)
+    if not input or vim.trim(input) == '' then
+      return
+    end
+    local dir = vim.fn.fnamemodify(vim.trim(input), ':p'):gsub('/+$', '')
+    vim.fn.mkdir(dir, 'p')
+
+    local key_or_prefix, dest, recursive
+    if node.kind == 'object' then
+      key_or_prefix = node.key
+      dest = dir .. '/' .. node.name
+      recursive = false
+    elseif node.kind == 'prefix' then
+      key_or_prefix = node.prefix
+      dest = dir .. '/' .. node.name
+      recursive = true
+    else
+      key_or_prefix = ''
+      dest = dir .. '/' .. node.bucket
+      recursive = true
+    end
+
+    notify(('Downloading %s -> %s ...'):format(s3_uri(node), dest))
+    M.ops.download(node.bucket, key_or_prefix, dest, recursive, function(err)
+      if err then
+        notify(err.message, vim.log.levels.ERROR)
+        return
+      end
+      notify('Downloaded to ' .. dest)
+    end)
+  end)
+end
+
+function M.delete(node, drawer)
+  if not ensure_writable() then
+    return
+  end
+
+  if node.kind == 'object' then
+    local choice = vim.fn.confirm(('Delete %s?'):format(s3_uri(node)), '&Yes\n&No', 2)
+    if choice ~= 1 then
+      return
+    end
+    M.ops.delete_object(node.bucket, node.key, function(err)
+      if err then
+        notify(err.message, vim.log.levels.ERROR)
+        return
+      end
+      notify('Deleted ' .. s3_uri(node))
+      drawer.refresh_node_id(parent_id_for_key(node.bucket, node.key))
+    end)
+    return
+  end
+
+  if node.kind == 'prefix' then
+    local choice = vim.fn.confirm(
+      ('Recursively delete %s and ALL objects inside?'):format(s3_uri(node)),
+      '&Yes\n&No',
+      2
+    )
+    if choice ~= 1 then
+      return
+    end
+    local trimmed = node.prefix:gsub('/$', '')
+    local parent_prefix = trimmed:match('^(.*/)') or ''
+    local parent_id = parent_prefix ~= '' and ('s3::prefix::' .. node.bucket .. '/' .. parent_prefix)
+      or ('s3::bucket::' .. node.bucket)
+    M.ops.delete_prefix(node.bucket, node.prefix, function(err)
+      if err then
+        notify(err.message, vim.log.levels.ERROR)
+        return
+      end
+      notify('Deleted prefix ' .. s3_uri(node))
+      drawer.refresh_node_id(parent_id)
+    end)
+    return
+  end
+
+  if node.kind == 'bucket' then
+    vim.ui.input({ prompt = ('Type bucket name `%s` to delete: '):format(node.bucket) }, function(input)
+      if vim.trim(input or '') ~= node.bucket then
+        notify('Bucket deletion cancelled', vim.log.levels.INFO)
+        return
+      end
+      M.ops.delete_bucket(node.bucket, false, function(err)
+        if not err then
+          notify('Deleted bucket s3://' .. node.bucket)
+          drawer.refresh_node_id('s3::root')
+          return
+        end
+        if err.raw and err.raw:lower():find('bucketnotempty', 1, true) then
+          local force = vim.fn.confirm(
+            ('Bucket `%s` is not empty. Force delete bucket AND all objects?'):format(node.bucket),
+            '&Yes\n&No',
+            2
+          )
+          if force ~= 1 then
+            return
+          end
+          M.ops.delete_bucket(node.bucket, true, function(ferr)
+            if ferr then
+              notify(ferr.message, vim.log.levels.ERROR)
+              return
+            end
+            notify('Force-deleted bucket s3://' .. node.bucket)
+            drawer.refresh_node_id('s3::root')
+          end)
+        else
+          notify(err.message, vim.log.levels.ERROR)
+        end
+      end)
+    end)
+  end
+end
+
+local function parse_dest_uri(default_bucket, input)
+  local trimmed = vim.trim(input or '')
+  if trimmed == '' then
+    return nil, nil, nil
+  end
+  if vim.startswith(trimmed, 's3://') then
+    local bkt, key = trimmed:match('^s3://([^/]+)/(.+)$')
+    if bkt and key then
+      return trimmed, bkt, key
+    end
+    return nil, nil, nil
+  end
+  local clean_key = trimmed:gsub('^/+', '')
+  return 's3://' .. default_bucket .. '/' .. clean_key, default_bucket, clean_key
+end
+
+function M.move(node, drawer)
+  if not ensure_writable() then
+    return
+  end
+  if node.kind ~= 'object' and node.kind ~= 'prefix' then
+    return
+  end
+
+  local is_prefix = node.kind == 'prefix'
+  local src_key = is_prefix and node.prefix or node.key
+  vim.ui.input({
+    prompt = ('Move/rename %s to (key or s3://bucket/key): '):format(s3_uri(node)),
+    default = src_key,
+  }, function(input)
+    local dst_uri, dst_bucket, dst_key = parse_dest_uri(node.bucket, input)
+    if not dst_uri or dst_uri == s3_uri(node) then
+      return
+    end
+    if is_prefix and dst_key:sub(-1) ~= '/' then
+      dst_key = dst_key .. '/'
+      dst_uri = dst_uri .. '/'
+    end
+    M.ops.move(s3_uri(node), dst_uri, is_prefix, function(err)
+      if err then
+        notify(err.message, vim.log.levels.ERROR)
+        return
+      end
+      notify(('Moved -> %s'):format(dst_uri))
+      local src_parent = is_prefix
+          and (function()
+            local t = node.prefix:gsub('/$', '')
+            local p = t:match('^(.*/)') or ''
+            return p ~= '' and ('s3::prefix::' .. node.bucket .. '/' .. p) or ('s3::bucket::' .. node.bucket)
+          end)()
+        or parent_id_for_key(node.bucket, node.key)
+      drawer.refresh_node_id(src_parent)
+      local dst_parent = parent_id_for_key(dst_bucket, dst_key:gsub('/$', ''))
+      if dst_parent ~= src_parent then
+        drawer.refresh_node_id(dst_parent)
+      end
+    end)
+  end)
+end
+
+function M.copy(node, drawer)
+  if not ensure_writable() then
+    return
+  end
+  if node.kind ~= 'object' then
+    return
+  end
+
+  vim.ui.input({
+    prompt = ('Copy %s to (key or s3://bucket/key): '):format(s3_uri(node)),
+    default = node.key,
+  }, function(input)
+    local dst_uri, dst_bucket, dst_key = parse_dest_uri(node.bucket, input)
+    if not dst_uri or dst_uri == s3_uri(node) then
+      return
+    end
+    M.ops.copy(s3_uri(node), dst_uri, false, function(err)
+      if err then
+        notify(err.message, vim.log.levels.ERROR)
+        return
+      end
+      notify(('Copied -> %s'):format(dst_uri))
+      drawer.refresh_node_id(parent_id_for_key(dst_bucket, dst_key))
+    end)
+  end)
+end
+
 return M

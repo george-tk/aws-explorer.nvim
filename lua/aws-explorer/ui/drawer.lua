@@ -28,6 +28,7 @@ local cache = {}
 local loading = {}
 local errors = {}
 local line_nodes = {}
+local filter_query = ''
 
 local function setup_highlights()
   local defs = {
@@ -154,6 +155,49 @@ local function fetch_node(node)
   end)
 end
 
+---@param node_id string
+function M.refresh_node_id(node_id)
+  cache[node_id] = nil
+  errors[node_id] = nil
+  if not expanded[node_id] then
+    M.render()
+    return
+  end
+  for _, n in pairs(line_nodes) do
+    if n.id == node_id then
+      fetch_node(n)
+      return
+    end
+  end
+  for _, svc in ipairs(services.all()) do
+    local root = svc.root_node()
+    if root.id == node_id then
+      fetch_node(root)
+      return
+    end
+  end
+  M.render()
+end
+
+local function matches_filter(node)
+  if filter_query == '' or node.kind == 'service' or node.kind == 'load_more' then
+    return true
+  end
+  local hay = ((node.label or node.name or '') .. ' ' .. (node.key or node.prefix or '')):lower()
+  if hay:find(filter_query, 1, true) then
+    return true
+  end
+  -- Keep expanded containers visible if any cached descendant matches
+  if node.expandable and expanded[node.id] and cache[node.id] then
+    for _, child in ipairs(cache[node.id]) do
+      if matches_filter(child) then
+        return true
+      end
+    end
+  end
+  return false
+end
+
 ---@param lines string[]
 ---@param highlights table[]
 ---@param virt_texts table[]
@@ -230,7 +274,9 @@ local function append_node(lines, highlights, virt_texts, node, depth, parent_li
   end
 
   for _, child in ipairs(children) do
-    append_node(lines, highlights, virt_texts, child, depth + 1, lnum)
+    if matches_filter(child) then
+      append_node(lines, highlights, virt_texts, child, depth + 1, lnum)
+    end
   end
 end
 
@@ -266,6 +312,9 @@ function M.render()
   )
   table.insert(lines, sub)
   table.insert(highlights, { 1, 0, #sub, 'AwsExplorerSubheader' })
+  if filter_query ~= '' then
+    table.insert(virt_texts, { 1, '/' .. filter_query, 'AwsExplorerMore' })
+  end
 
   local sep = string.rep('─', math.max(10, width - 2))
   table.insert(lines, sep)
@@ -380,27 +429,41 @@ function M.actions.refresh_all()
   end
 end
 
-function M.actions.preview()
-  local node = M.current_node()
-  local svc = node and services.get(node.service)
-  if svc and svc.preview then
-    svc.preview(node, M)
+local function dispatch(method)
+  return function()
+    local node = M.current_node()
+    local svc = node and services.get(node.service)
+    if svc and svc[method] then
+      svc[method](node, M)
+    end
   end
 end
 
-function M.actions.edit()
-  local node = M.current_node()
-  local svc = node and services.get(node.service)
-  if svc and svc.edit then
-    svc.edit(node, M)
-  end
+M.actions.preview = dispatch('preview')
+M.actions.edit = dispatch('edit')
+M.actions.inspect = dispatch('inspect')
+M.actions.create = dispatch('create')
+M.actions.create_file = dispatch('create_file')
+M.actions.upload = dispatch('upload')
+M.actions.download = dispatch('download')
+M.actions.delete = dispatch('delete')
+M.actions.move = dispatch('move')
+M.actions.copy = dispatch('copy')
+
+function M.actions.filter()
+  vim.ui.input({ prompt = 'Filter explorer (empty clears): ', default = filter_query }, function(input)
+    if input == nil then
+      return
+    end
+    filter_query = vim.trim(input):lower()
+    M.render()
+  end)
 end
 
-function M.actions.inspect()
-  local node = M.current_node()
-  local svc = node and services.get(node.service)
-  if svc and svc.inspect then
-    svc.inspect(node, M)
+function M.actions.clear_filter()
+  if filter_query ~= '' then
+    filter_query = ''
+    M.render()
   end
 end
 
@@ -462,7 +525,14 @@ function M.actions.help()
     ' p              Read-only preview of S3 object',
     ' e              Open S3 object in editable s3:// buffer',
     ' K              Show bucket/object metadata popup',
+    ' a              Create bucket (on S3) or folder/prefix',
+    ' A              Create new file and open in buffer',
+    ' u              Upload local file or directory',
+    ' x              Download object, prefix, or bucket',
+    ' d              Delete object, prefix, or bucket',
+    ' m / c          Move/rename or copy S3 object',
     ' y / Y          Yank s3:// URI / Yank ARN',
+    ' / / <Esc>      Filter tree / Clear filter',
     ' r / R          Refresh current node / Refresh all',
     ' P / G          Switch AWS profile / Switch region',
     ' ?              Show this help',
@@ -482,8 +552,17 @@ local function bind_keymaps(b)
   map('p', M.actions.preview, 'Preview S3 Object')
   map('e', M.actions.edit, 'Edit S3 Object')
   map('K', M.actions.inspect, 'Inspect Metadata')
+  map('a', M.actions.create, 'Create Bucket / Folder')
+  map('A', M.actions.create_file, 'Create New File')
+  map('u', M.actions.upload, 'Upload File / Directory')
+  map('x', M.actions.download, 'Download Object / Prefix')
+  map('d', M.actions.delete, 'Delete Resource')
+  map('m', M.actions.move, 'Move / Rename')
+  map('c', M.actions.copy, 'Copy Object')
   map('y', M.actions.yank_uri, 'Yank S3 URI')
   map('Y', M.actions.yank_arn, 'Yank ARN')
+  map('/', M.actions.filter, 'Filter Explorer')
+  map('<Esc>', M.actions.clear_filter, 'Clear Filter')
   map('r', M.actions.refresh, 'Refresh Node')
   map('R', M.actions.refresh_all, 'Refresh All')
   map('P', M.actions.switch_profile, 'Switch AWS Profile')
@@ -575,6 +654,7 @@ function M.reset()
   loading = {}
   errors = {}
   line_nodes = {}
+  filter_query = ''
 end
 
 return M

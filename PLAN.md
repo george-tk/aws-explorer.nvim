@@ -137,18 +137,18 @@ require('aws-explorer').setup({
   - Guard against opening huge or binary files without confirmation.
 
 ### Phase 3: S3 Explorer — Full CRUD Operations
-- [ ] **Create bucket** (`a` on S3 root): prompts for bucket name (validates DNS-compliant naming) and runs `s3api create-bucket`.
-- [ ] **Create folder / prefix** (`a` inside bucket or prefix): creates zero-byte trailing-`/` marker object (`s3api put-object`).
-- [ ] **Create new empty file** (`A` inside bucket or prefix): creates object and opens it in an editable `s3://` buffer.
-- [ ] **Upload file / directory** (`u` on bucket or prefix): prompts for local path (with file completion), runs `aws s3 cp` (or `--recursive` for dirs), refreshes target prefix.
-- [ ] **Download object / prefix** (`x` or `g` on object/prefix): prompts for local destination directory (defaulting to `cwd` or configurable `download_dir`), runs `aws s3 cp` (recursive for prefixes).
-- [ ] **Delete** (`d` on object, prefix, or bucket):
+- [x] **Create bucket** (`a` on S3 root): prompts for bucket name (validates DNS-compliant naming) and runs `s3api create-bucket`.
+- [x] **Create folder / prefix** (`a` inside bucket or prefix): creates zero-byte trailing-`/` marker object (`s3api put-object`).
+- [x] **Create new empty file** (`A` inside bucket or prefix): creates object and opens it in an editable `s3://` buffer.
+- [x] **Upload file / directory** (`u` on bucket or prefix): prompts for local path (with file completion), runs `aws s3 cp` (or `--recursive` for dirs), refreshes target prefix.
+- [x] **Download object / prefix** (`x` on object/prefix/bucket): prompts for local destination directory (defaulting to `cwd` or configurable `download_dir`), runs `aws s3 cp` (recursive for prefixes/buckets).
+- [x] **Delete** (`d` on object, prefix, or bucket):
   - Single object: confirm `y/N` -> `s3api delete-object`.
-  - Prefix (folder): confirm with object count warning -> `aws s3 rm --recursive`.
+  - Prefix (folder): confirm with recursive warning -> `aws s3 rm --recursive`.
   - Bucket: require typing the bucket name to confirm -> `aws s3 rb` (with optional `--force` prompt if non-empty).
-- [ ] **Rename / Move & Copy** (`m` move/rename, `c` copy): prompts for destination key/bucket, runs `aws s3 mv` / `aws s3 cp`, refreshes source & destination nodes.
-- [ ] **Filter / Search** (`/`): quick filter on loaded nodes or bucket prefix search.
-- [ ] End-to-end integration test suite (`tests/test_s3_floci.lua`) exercising every CRUD action against Floci.
+- [x] **Rename / Move & Copy** (`m` move/rename, `c` copy): prompts for destination key/bucket, runs `aws s3 mv` / `aws s3 cp`, refreshes source & destination nodes.
+- [x] **Filter / Search** (`/`): quick filter on loaded nodes (`<Esc>` clears).
+- [x] End-to-end integration test suite (`tests/test_s3_floci.lua`) exercising every CRUD action against Floci.
 
 ### Phase 4: Neovim Ecosystem Integration & Polish
 - [ ] Optional integration with `snacks.picker` / `telescope` for fuzzy-finding buckets and keys.
