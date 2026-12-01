@@ -13,12 +13,12 @@ function M.check()
     vim.health.error('Neovim >= 0.10 is required for async vim.system support')
   end
 
-  local aws_bin = config.get().aws_bin or 'aws'
+  local aws_bin = cli.resolve_bin()
   if vim.fn.executable(aws_bin) == 1 then
     local res = vim.system({ aws_bin, '--version' }, { text = true, timeout = 5000 }):wait()
     local ver = vim.trim((res.stdout or '') ~= '' and res.stdout or (res.stderr or ''))
     if res.code == 0 then
-      vim.health.ok('AWS CLI found: ' .. ver)
+      vim.health.ok(('AWS CLI found (%s): %s'):format(aws_bin, ver))
     else
       vim.health.warn('AWS CLI executable found but `--version` failed: ' .. ver)
     end

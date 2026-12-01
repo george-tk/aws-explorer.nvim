@@ -12,16 +12,35 @@ local function has_flag(args, flag)
   return false
 end
 
+---@return string
+function M.resolve_bin()
+  local bin = config.get().aws_bin or 'aws'
+  if vim.fn.executable(bin) == 1 then
+    return bin
+  end
+  if bin == 'aws' then
+    for _, candidate in ipairs({
+      vim.fn.expand('~/.local/bin/aws'),
+      '/usr/local/bin/aws',
+      '/opt/homebrew/bin/aws',
+    }) do
+      if vim.fn.executable(candidate) == 1 then
+        return candidate
+      end
+    end
+  end
+  return bin
+end
+
 ---@param args string[]
 ---@param opts? { raw?: boolean, profile?: string, region?: string, endpoint_url?: string, env?: table<string, string>, timeout_ms?: integer }
 ---@return string[] cmd
 ---@return table<string, string> env
 function M.build_cmd(args, opts)
   opts = opts or {}
-  local cfg = config.get()
   local ctx = state.context()
 
-  local cmd = { cfg.aws_bin or 'aws' }
+  local cmd = { M.resolve_bin() }
   vim.list_extend(cmd, args)
 
   local aws_profile = opts.profile ~= nil and opts.profile or ctx.aws_profile
