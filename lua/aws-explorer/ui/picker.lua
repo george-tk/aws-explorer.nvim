@@ -5,22 +5,24 @@ local M = {}
 ---@field value any
 ---@field is_dir? boolean
 ---@field is_current? boolean
+---@field existing_name? string
 
 ---@class AwsExplorerPickerOpts
 ---@field title string
 ---@field start_path string
+---@field format_title? fun(path: string): string
 ---@field load fun(path: string, cb: fun(err?: string, items?: AwsExplorerPickerItem[]))
 ---@field parent_path fun(path: string): string|nil
 ---@field on_select fun(item: AwsExplorerPickerItem, current_path: string)
 ---@field on_create_dir? fun(current_path: string, refresh: fun(next_path?: string))
----@field select_current_label? fun(path: string): string
+---@field select_current_label? fun(path: string): string|nil
 
---- Interactive floating browser picker with:
----   <CR>  Select highlighted item (or current folder)
----   l     Enter highlighted folder
----   h / - Go up to parent folder
----   a     Create new folder (when on_create_dir is provided)
----   q/Esc Cancel
+--- Unified floating browser picker using one-hand h/l navigation:
+---   l / <Right>   Enter folder/bucket, OR select file / `[✓] Select this folder`
+---   h / <Left>/-  Go up to parent folder (or bucket list)
+---   a             Create new folder (when on_create_dir is provided)
+---   q / <Esc>     Cancel
+---   <CR>          Disabled (<Nop>) by design
 ---@param opts AwsExplorerPickerOpts
 function M.browse(opts)
   local current_path = opts.start_path
@@ -32,7 +34,7 @@ function M.browse(opts)
   vim.bo[buf].bufhidden = 'wipe'
   vim.bo[buf].swapfile = false
 
-  local width = math.min(math.max(54, math.floor(vim.o.columns * 0.55)), 90)
+  local width = math.min(math.max(58, math.floor(vim.o.columns * 0.58)), 96)
   local height = math.min(math.max(12, math.floor(vim.o.lines * 0.5)), 24)
   local row = math.max(0, math.floor((vim.o.lines - height) / 2) - 1)
   local col = math.max(0, math.floor((vim.o.columns - width) / 2))
@@ -47,8 +49,8 @@ function M.browse(opts)
     border = 'rounded',
     title = ' ' .. opts.title .. ' ',
     title_pos = 'center',
-    footer = opts.on_create_dir and ' <CR> select │ l enter │ h up │ a new dir │ q close '
-      or ' <CR> select │ l enter │ h up │ q close ',
+    footer = opts.on_create_dir and ' l enter/select │ h up │ a new dir │ q close '
+      or ' l enter/select │ h up │ q close ',
     footer_pos = 'center',
   })
   vim.wo[win].cursorline = true
@@ -77,8 +79,11 @@ function M.browse(opts)
     vim.bo[buf].modifiable = true
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
     vim.bo[buf].modifiable = false
+
+    local display_path = opts.format_title and opts.format_title(current_path)
+      or (current_path ~= '' and current_path or '/')
     pcall(vim.api.nvim_win_set_config, win, {
-      title = (' %s: %s '):format(opts.title, current_path ~= '' and current_path or '/'),
+      title = (' %s: %s '):format(opts.title, display_path),
       title_pos = 'center',
     })
     pcall(vim.api.nvim_win_set_cursor, win, { 1, 0 })
@@ -108,9 +113,10 @@ function M.browse(opts)
         return
       end
       items = {}
-      if opts.select_current_label then
+      local sel_label = opts.select_current_label and opts.select_current_label(current_path) or nil
+      if sel_label then
         table.insert(items, {
-          label = opts.select_current_label(current_path),
+          label = sel_label,
           value = current_path,
           is_dir = true,
           is_current = true,
@@ -127,7 +133,10 @@ function M.browse(opts)
     end
   end
 
-  map('<CR>', function()
+  -- Explicitly disable <CR> so all navigation/selection goes through l
+  map('<CR>', '<Nop>')
+
+  map({ 'l', '<Right>' }, function()
     if loading then
       return
     end
@@ -135,17 +144,11 @@ function M.browse(opts)
     if not item then
       return
     end
-    close()
-    opts.on_select(item, current_path)
-  end)
-
-  map({ 'l', '<Right>' }, function()
-    if loading then
-      return
-    end
-    local item = current_item()
-    if item and item.is_dir and not item.is_current then
+    if item.is_dir and not item.is_current then
       load_dir(item.value)
+    else
+      close()
+      opts.on_select(item, current_path)
     end
   end)
 

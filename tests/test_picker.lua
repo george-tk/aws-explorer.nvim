@@ -13,14 +13,14 @@ local function feed(keys)
   vim.api.nvim_feedkeys(term, 'mx', false)
 end
 
-T['picker supports l to enter folder, h to go up, and <CR> to select highlighted folder'] = function()
+T['picker uses l to enter folders or select current/file, h to go up, and disables <CR>'] = function()
   local tree = {
     [''] = {
       { label = 'alpha/', value = 'alpha/', is_dir = true },
-      { label = 'beta/', value = 'beta/', is_dir = true },
     },
     ['alpha/'] = {
       { label = 'nested/', value = 'alpha/nested/', is_dir = true },
+      { label = 'app.json', value = 'alpha/', is_dir = false, existing_name = 'app.json' },
     },
   }
 
@@ -29,7 +29,7 @@ T['picker supports l to enter folder, h to go up, and <CR> to select highlighted
     title = 'Test',
     start_path = '',
     select_current_label = function(p)
-      return '[✓] Select ' .. (p ~= '' and p or '/')
+      return p ~= '' and ('[✓] Select ' .. p) or nil
     end,
     load = function(path, cb)
       cb(nil, tree[path] or {})
@@ -46,21 +46,28 @@ T['picker supports l to enter folder, h to go up, and <CR> to select highlighted
     end,
   })
 
-  -- Line 1 = select current, Line 2 = alpha/, Line 3 = beta/
-  vim.api.nvim_win_set_cursor(win, { 2, 0 })
+  -- At root (''), select_current_label is nil, so line 1 is alpha/
+  feed('<CR>') -- must be a no-op
+  assert(vim.api.nvim_win_is_valid(win), '<CR> should not close picker')
+  assert(selected == nil, '<CR> should not select')
+
   feed('l') -- enter alpha/
   local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-  assert(lines[2] and lines[2]:find('nested/', 1, true), 'l should drill into alpha/')
+  assert(lines[1] and lines[1]:find('Select alpha/', 1, true), 'select-current row missing in alpha/')
+  assert(lines[3] and lines[3]:find('app.json', 1, true), 'file row missing in alpha/')
 
-  feed('h') -- back to root
+  -- Test h goes up to root, then l back into alpha/
+  feed('h')
   lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-  assert(lines[3] and lines[3]:find('beta/', 1, true), 'h should return to root')
+  assert(lines[1] and lines[1]:find('alpha/', 1, true), 'h should return to root')
 
-  vim.api.nvim_win_set_cursor(win, { 3, 0 }) -- highlight beta/
-  feed('<CR>') -- select beta/ directly without entering it
-  assert(selected ~= nil, '<CR> should select highlighted folder')
-  eq(selected.value, 'beta/')
-  assert(not vim.api.nvim_win_is_valid(win), 'picker window should close after <CR>')
+  feed('l') -- back into alpha/
+  vim.api.nvim_win_set_cursor(win, { 3, 0 }) -- app.json
+  feed('l') -- l on file selects it
+  assert(selected ~= nil, 'l on file should select it')
+  eq(selected.value, 'alpha/')
+  eq(selected.existing_name, 'app.json')
+  assert(not vim.api.nvim_win_is_valid(win), 'picker should close on selection')
 end
 
 return T
