@@ -457,7 +457,7 @@ end
 
 function M.actions.help()
   popup.show('AWS Explorer Keymaps', {
-    ' <CR> / o / l   Expand/collapse node, or edit S3 object',
+    ' <CR> / o / l   Expand/collapse node, or preview S3 object',
     ' h              Collapse node, or jump to parent',
     ' p              Read-only preview of S3 object',
     ' e              Open S3 object in editable s3:// buffer',

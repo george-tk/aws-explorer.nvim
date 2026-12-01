@@ -173,7 +173,8 @@ Because `drawer.lua` delegates to `services/`, each service below plugs into the
 | Key | Context | Action |
 |---|---|---|
 | `<CR>` / `o` / `l` | Service / Bucket / Prefix | Expand or collapse node |
-| `<CR>` / `e` | Object | Open object in editable `s3://` buffer (`:w` syncs) |
+| `<CR>` / `o` / `l` | Object | Read-only preview in editor window |
+| `e` | Object | Open object in editable `s3://` buffer (`:w` syncs) |
 | `h` | Any node | Collapse expanded node, or jump to parent |
 | `p` | Object | Read-only preview in editor window |
 | `K` | Bucket / Object | Floating metadata details popup |

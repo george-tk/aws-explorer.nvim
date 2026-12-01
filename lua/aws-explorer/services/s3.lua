@@ -415,7 +415,7 @@ end
 
 function M.open(node, drawer)
   if node.kind == 'object' then
-    M.edit(node, drawer)
+    M.preview(node, drawer)
   end
 end
 
