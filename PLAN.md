@@ -103,14 +103,14 @@ require('aws-explorer').setup({
 ## 4. Phased Implementation Roadmap
 
 ### Phase 0: Project Scaffolding, Floci Harness & Core CLI Runner
-- [ ] Add `docker-compose.yml` for Floci and `scripts/seed-floci.sh`.
-- [ ] Implement `config.lua` and `state.lua` (profile, region, `endpoint_url`, read-only flag, node cache).
-- [ ] Implement `cli.lua`:
+- [x] Add `docker-compose.yml` for Floci and `scripts/seed-floci.sh`.
+- [x] Implement `config.lua` and `state.lua` (profile, region, `endpoint_url`, read-only flag, node cache).
+- [x] Implement `cli.lua`:
   - Async `cli.run(args, opts, cb)` via `vim.system`.
   - Injects `--profile`, `--region`, `--endpoint-url`, `--output json`, and preset env vars.
   - Parses JSON stdout cleanly; detects expired SSO/credential errors and surfaces actionable messages.
-- [ ] Implement `health.lua` (`:checkhealth aws-explorer`).
-- [ ] Add headless `mini.test` harness + `tests/test_cli.lua`.
+- [x] Implement `health.lua` (`:checkhealth aws-explorer`).
+- [x] Add headless test harness + `tests/test_cli.lua`.
 
 ### Phase 1: Right-Side Explorer Drawer & Context Switcher
 - [ ] Implement `ui/drawer.lua`:
