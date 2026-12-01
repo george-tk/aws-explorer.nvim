@@ -113,25 +113,25 @@ require('aws-explorer').setup({
 - [x] Add headless test harness + `tests/test_cli.lua`.
 
 ### Phase 1: Right-Side Explorer Drawer & Context Switcher
-- [ ] Implement `ui/drawer.lua`:
+- [x] Implement `ui/drawer.lua`:
   - Docked right panel (`botright vertical 38split`), `buftype = 'nofile'`, `filetype = 'aws-explorer'`, `winfixbuf = true`.
   - Header showing active `[profile | region]` (and `[LOCAL: floci]` badge when using a custom endpoint).
   - Tree renderer with expand/collapse chevrons (`` / ``), Nerd Font icons, extmark highlights, and inline loading spinners.
   - Core navigation keymaps: `<CR>` / `o` / `l` (toggle/open), `h` (collapse or jump to parent), `r` (refresh node), `R` (refresh all), `?` (help), `q` (close).
-- [ ] Profile & Region switcher (`P` for profile from `~/.aws/config` + configured presets, `G` for region).
-- [ ] User commands: `:AwsExplorer [open|close|toggle|profile|region]`.
-- [ ] Unit tests in `tests/test_drawer.lua`.
+- [x] Profile & Region switcher (`P` for profile from `~/.aws/config` + configured presets, `G` for region).
+- [x] User commands: `:AwsExplorer [open|close|toggle|profile|region]`.
+- [x] Unit tests in `tests/test_drawer.lua`.
 
 ### Phase 2: S3 Explorer — Browse, Inspect & Edit in Buffer
-- [ ] List buckets (`aws s3api list-buckets`) under the `S3` service root node.
-- [ ] Lazy-expand buckets and prefixes (`aws s3api list-objects-v2 --bucket <bkt> --prefix <pfx> --delimiter / --max-keys <page_size>`).
+- [x] List buckets (`aws s3api list-buckets`) under the `S3` service root node.
+- [x] Lazy-expand buckets and prefixes (`aws s3api list-objects-v2 --bucket <bkt> --prefix <pfx> --delimiter / --max-keys <page_size>`).
   - Pagination support via a selectable `… Load more objects` node using `NextContinuationToken`.
   - Display human-readable object sizes (`12.4 KB`) as virtual text on the right.
-- [ ] Metadata popup (`K` on bucket or object):
+- [x] Metadata popup (`K` on bucket or object):
   - Shows size, `LastModified`, `ETag`, `ContentType`, `StorageClass`, ARN, and `s3://bucket/key`.
-- [ ] Clipboard helpers: `y` yanks `s3://bucket/key`, `Y` yanks ARN (`arn:aws:s3:::bucket/key`).
-- [ ] Read-only preview (`p`): opens object in an unlisted scratch buffer in the main editing window with auto-detected filetype (JSON, YAML, SQL, CSV, etc.).
-- [ ] Live buffer editing (`<CR>` / `e` on text objects):
+- [x] Clipboard helpers: `y` yanks `s3://bucket/key`, `Y` yanks ARN (`arn:aws:s3:::bucket/key`).
+- [x] Read-only preview (`p`): opens object in an unlisted scratch buffer in the main editing window with auto-detected filetype (JSON, YAML, SQL, CSV, etc.).
+- [x] Live buffer editing (`<CR>` / `e` on text objects):
   - Downloads object to a managed buffer named `s3://<bucket>/<key>`.
   - Hooks `BufWriteCmd` so `:w` uploads changes back to S3 (`aws s3 cp - s3://...`), with confirmation prompt and status notification.
   - Guard against opening huge or binary files without confirmation.

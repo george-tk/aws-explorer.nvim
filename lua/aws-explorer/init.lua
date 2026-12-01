@@ -1,10 +1,23 @@
 local config = require('aws-explorer.config')
 local state = require('aws-explorer.state')
 local cli = require('aws-explorer.cli')
+local drawer = require('aws-explorer.ui.drawer')
 
 local M = {}
 
 local command_registered = false
+
+function M.open()
+  return drawer.open()
+end
+
+function M.close()
+  drawer.close()
+end
+
+function M.toggle()
+  drawer.toggle()
+end
 
 local function register_commands()
   if command_registered then
@@ -13,8 +26,14 @@ local function register_commands()
   command_registered = true
 
   vim.api.nvim_create_user_command('AwsExplorer', function(opts)
-    local sub = opts.fargs[1] or 'status'
-    if sub == 'health' then
+    local sub = opts.fargs[1] or 'toggle'
+    if sub == 'toggle' then
+      drawer.toggle()
+    elseif sub == 'open' then
+      drawer.open()
+    elseif sub == 'close' then
+      drawer.close()
+    elseif sub == 'health' then
       vim.cmd('checkhealth aws-explorer')
     elseif sub == 'status' then
       local ctx = state.context()
@@ -31,33 +50,20 @@ local function register_commands()
       local target = opts.fargs[2]
       if target then
         state.set_profile(target)
+        drawer.actions.refresh_all()
         vim.notify('Switched AWS profile to ' .. target, vim.log.levels.INFO, { title = 'AWS Explorer' })
         return
       end
-      local profiles = cli.list_profiles()
-      vim.ui.select(profiles, { prompt = 'Select AWS Profile / Preset' }, function(choice)
-        if choice then
-          state.set_profile(choice)
-          vim.notify('Switched AWS profile to ' .. choice, vim.log.levels.INFO, { title = 'AWS Explorer' })
-        end
-      end)
-    elseif sub == 'buckets' then
-      -- Phase 0 smoke-test subcommand to verify live async CLI + Floci connectivity
-      cli.run({ 's3api', 'list-buckets' }, function(err, data)
-        if err then
-          vim.notify(err.message, vim.log.levels.ERROR, { title = 'AWS Explorer' })
-          return
-        end
-        local names = {}
-        for _, b in ipairs(data.Buckets or {}) do
-          table.insert(names, b.Name)
-        end
-        vim.notify(
-          #names > 0 and ('S3 Buckets: ' .. table.concat(names, ', ')) or 'No S3 buckets found',
-          vim.log.levels.INFO,
-          { title = 'AWS Explorer' }
-        )
-      end)
+      drawer.actions.switch_profile()
+    elseif sub == 'region' then
+      local target = opts.fargs[2]
+      if target then
+        state.set_region(target)
+        drawer.actions.refresh_all()
+        vim.notify('Switched AWS region to ' .. target, vim.log.levels.INFO, { title = 'AWS Explorer' })
+        return
+      end
+      drawer.actions.switch_region()
     else
       vim.notify('Unknown subcommand: ' .. sub, vim.log.levels.WARN, { title = 'AWS Explorer' })
     end
@@ -66,7 +72,7 @@ local function register_commands()
     complete = function(_, line)
       local parts = vim.split(line, '%s+', { trimempty = true })
       if #parts <= 2 then
-        return { 'status', 'health', 'profile', 'buckets' }
+        return { 'toggle', 'open', 'close', 'profile', 'region', 'status', 'health' }
       end
       if parts[2] == 'profile' then
         return cli.list_profiles()
