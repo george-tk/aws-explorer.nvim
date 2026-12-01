@@ -36,6 +36,23 @@ T['validate_bucket_name enforces S3 naming rules'] = function()
   assert(s3.validate_bucket_name('-leading-hyphen') == false)
 end
 
+T['ancestor_node_ids includes bucket and every intermediate prefix'] = function()
+  assert(
+    vim.deep_equal(s3.ancestor_node_ids('app-assets', 'a/b/file.json'), {
+      's3::bucket::app-assets',
+      's3::prefix::app-assets/a/',
+      's3::prefix::app-assets/a/b/',
+    }),
+    'expected bucket + intermediate prefixes'
+  )
+  assert(
+    vim.deep_equal(s3.ancestor_node_ids('app-assets', 'root.txt'), {
+      's3::bucket::app-assets',
+    }),
+    'expected bucket only for root object'
+  )
+end
+
 T['full S3 CRUD lifecycle against local Floci'] = function()
   setup_floci()
 
