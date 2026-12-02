@@ -3,7 +3,7 @@ local state = require('aws-explorer.state')
 local cli = require('aws-explorer.cli')
 local icons = require('aws-explorer.ui.icons')
 local popup = require('aws-explorer.ui.popup')
-local picker = require('aws-explorer.ui.picker')
+local inline_input = require('aws-explorer.ui.inline_input')
 
 local M = {
   id = 's3',
@@ -168,6 +168,186 @@ function M.fetch_children(node, cb)
   if node.kind == 'bucket' or node.kind == 'prefix' then
     list_objects(node.bucket, node.prefix or '', node.id, nil, cb)
   end
+end
+
+--- Determine search scope from the currently highlighted tree node.
+---@param node? table
+---@return { key: string, kind: 'service'|'bucket'|'prefix', bucket?: string, prefix?: string, label: string, broad: boolean }
+function M.search_scope(node)
+  if not node or node.kind == 'service' then
+    return { key = 's3::all', kind = 'service', label = 'S3 (all)', broad = true }
+  end
+  if node.kind == 'bucket' then
+    return {
+      key = 's3::bucket::' .. node.bucket,
+      kind = 'bucket',
+      bucket = node.bucket,
+      prefix = '',
+      label = node.bucket .. '/',
+      broad = false,
+    }
+  end
+  if node.kind == 'prefix' then
+    return {
+      key = 's3::prefix::' .. node.bucket .. '/' .. (node.prefix or ''),
+      kind = 'prefix',
+      bucket = node.bucket,
+      prefix = node.prefix or '',
+      label = (node.name or node.prefix) .. '/',
+      broad = false,
+    }
+  end
+  if node.kind == 'object' and node.bucket then
+    local pfx = (node.key or ''):match('^(.*/)') or ''
+    if pfx ~= '' then
+      local base = pfx:gsub('/$', ''):match('([^/]+)$') or pfx
+      return {
+        key = 's3::prefix::' .. node.bucket .. '/' .. pfx,
+        kind = 'prefix',
+        bucket = node.bucket,
+        prefix = pfx,
+        label = base .. '/',
+        broad = false,
+      }
+    end
+    return {
+      key = 's3::bucket::' .. node.bucket,
+      kind = 'bucket',
+      bucket = node.bucket,
+      prefix = '',
+      label = node.bucket .. '/',
+      broad = false,
+    }
+  end
+  return { key = 's3::all', kind = 'service', label = 'S3 (all)', broad = true }
+end
+
+local function append_bucket_objects(results, bucket, base_prefix, odata, parent_item, base_depth)
+  local prefix_items = {}
+  local root_sort = parent_item and parent_item.sort or ('!' .. bucket .. ' ')
+  local start_depth = base_depth or 0
+
+  for _, obj in ipairs((odata and odata.Contents) or {}) do
+    local key = obj.Key
+    if key and key ~= '' and key ~= base_prefix then
+      local rel = (base_prefix ~= '' and vim.startswith(key, base_prefix)) and key:sub(#base_prefix + 1) or key
+      local acc = base_prefix
+      local cur_parent = parent_item
+      local cur_depth = start_depth
+      local cur_sort = root_sort
+
+      for part in rel:gmatch('([^/]+)/') do
+        acc = acc .. part .. '/'
+        if not prefix_items[acc] then
+          local pnode = make_prefix_node(bucket, acc)
+          local pitem = {
+            text = bucket .. '/' .. acc,
+            node = pnode,
+            depth = cur_depth,
+            parent = cur_parent,
+            parent_id = cur_parent and cur_parent.node and cur_parent.node.id or ('s3::bucket::' .. bucket),
+            sort = cur_sort .. '!' .. part .. ' ',
+            search_open = true,
+          }
+          prefix_items[acc] = pitem
+          table.insert(results, pitem)
+        end
+        cur_parent = prefix_items[acc]
+        cur_sort = cur_parent.sort
+        cur_depth = cur_depth + 1
+      end
+
+      if key:sub(-1) ~= '/' then
+        local onode = make_object_node(bucket, obj)
+        local pfx = key:match('^(.*/)') or ''
+        local pid = pfx ~= '' and ('s3::prefix::' .. bucket .. '/' .. pfx) or ('s3::bucket::' .. bucket)
+        table.insert(results, {
+          text = bucket .. '/' .. key,
+          node = onode,
+          depth = cur_depth,
+          parent = cur_parent,
+          parent_id = pid,
+          sort = cur_sort .. '#' .. onode.name .. ' ',
+        })
+      end
+    end
+  end
+end
+
+--- Fetch a tree-structured searchable list scoped to `scope` (S3 root, single bucket, or single prefix).
+--- Items link `parent` + `sort` so Snacks.picker `keep_parents = true` preserves folder hierarchy while searching.
+---@param scope table
+---@param cb fun(items: table[], truncated: boolean)
+function M.fetch_search_index(scope, cb)
+  if type(scope) == 'function' then
+    cb = scope
+    scope = M.search_scope(nil)
+  end
+
+  if scope.kind == 'bucket' or scope.kind == 'prefix' then
+    local args = { 's3api', 'list-objects-v2', '--bucket', scope.bucket, '--max-keys', '1000' }
+    if scope.prefix and scope.prefix ~= '' then
+      vim.list_extend(args, { '--prefix', scope.prefix })
+    end
+    cli.run(args, function(err, data)
+      if err then
+        cb({}, false)
+        return
+      end
+      local results = {}
+      append_bucket_objects(results, scope.bucket, scope.prefix or '', data, nil, 0)
+      table.sort(results, function(a, b)
+        return a.sort < b.sort
+      end)
+      cb(results, data and data.IsTruncated == true)
+    end)
+    return
+  end
+
+  cli.run({ 's3api', 'list-buckets' }, function(err, data)
+    if err then
+      cb({}, false)
+      return
+    end
+    local buckets = (data and data.Buckets) or {}
+    if #buckets == 0 then
+      cb({}, false)
+      return
+    end
+
+    local results = {}
+    local any_truncated = false
+    local remaining = #buckets
+    for _, b in ipairs(buckets) do
+      local bnode = make_bucket_node(b)
+      local bitem = {
+        text = b.Name,
+        node = bnode,
+        depth = 0,
+        parent = nil,
+        parent_id = 's3::root',
+        sort = '!' .. b.Name .. ' ',
+        search_open = true,
+      }
+      table.insert(results, bitem)
+
+      cli.run({ 's3api', 'list-objects-v2', '--bucket', b.Name, '--max-keys', '1000' }, function(oerr, odata)
+        if not oerr and odata then
+          if odata.IsTruncated then
+            any_truncated = true
+          end
+          append_bucket_objects(results, b.Name, '', odata, bitem, 1)
+        end
+        remaining = remaining - 1
+        if remaining == 0 then
+          table.sort(results, function(a, b2)
+            return a.sort < b2.sort
+          end)
+          cb(results, any_truncated)
+        end
+      end)
+    end
+  end)
 end
 
 function M.load_more(node, drawer)
@@ -538,26 +718,52 @@ function M.ops.copy(src_uri, dst_uri, recursive, cb)
   cli.run(args, { raw = true }, cb)
 end
 
-function M.create(node, drawer)
+local function sibling_exists(drawer, parent_id, name, is_prefix, ignore_name)
+  if not name or name == '' or name == ignore_name then
+    return false
+  end
+  local children = drawer.get_cached(parent_id) or {}
+  for _, child in ipairs(children) do
+    if is_prefix and child.kind == 'prefix' and child.name == name then
+      return true
+    end
+    if not is_prefix and child.kind == 'object' and child.name == name then
+      return true
+    end
+  end
+  return false
+end
+
+function M.create(node, drawer, picker_ref)
   if not ensure_writable() then
     return
   end
+  local win = drawer.list_win(picker_ref)
 
   if node.kind == 'service' then
-    vim.ui.input({ prompt = 'New S3 bucket name: ' }, function(input)
-      local name = input and vim.trim(input) or ''
-      if name == '' then
-        return
-      end
-      M.ops.create_bucket(name, function(err)
-        if err then
-          notify(err.message, vim.log.levels.ERROR)
-          return
+    inline_input.open({
+      prompt = 'New S3 bucket',
+      win = win,
+      row_offset = 1,
+      exists = function(val)
+        for _, child in ipairs(drawer.get_cached('s3::root') or {}) do
+          if child.name == val then
+            return true
+          end
         end
-        notify('Created bucket s3://' .. name)
-        drawer.refresh_node_id('s3::root')
-      end)
-    end)
+        return false
+      end,
+      on_confirm = function(name)
+        M.ops.create_bucket(name, function(err)
+          if err then
+            notify(err.message, vim.log.levels.ERROR)
+            return
+          end
+          notify('Created bucket s3://' .. name)
+          drawer.refresh_node_id('s3::root')
+        end)
+      end,
+    })
     return
   end
 
@@ -566,24 +772,33 @@ function M.create(node, drawer)
     return
   end
 
-  vim.ui.input({ prompt = ('New folder in s3://%s/%s: '):format(bucket, prefix) }, function(input)
-    local folder = input and vim.trim(input):gsub('^/+', ''):gsub('/+$', '') or ''
-    if folder == '' then
-      return
-    end
-    local key = prefix .. folder .. '/'
-    M.ops.create_object(bucket, key, function(err)
-      if err then
-        notify(err.message, vim.log.levels.ERROR)
+  inline_input.open({
+    prompt = ('New folder in %s/%s'):format(bucket, prefix),
+    win = win,
+    row_offset = 1,
+    exists = function(val)
+      local clean = val:gsub('^/+', ''):gsub('/+$', '')
+      return sibling_exists(drawer, refresh_id, clean, true)
+    end,
+    on_confirm = function(input)
+      local folder = input:gsub('^/+', ''):gsub('/+$', '')
+      if folder == '' then
         return
       end
-      notify(('Created folder s3://%s/%s'):format(bucket, key))
-      drawer.refresh_node_id(refresh_id)
-    end)
-  end)
+      local key = prefix .. folder .. '/'
+      M.ops.create_object(bucket, key, function(err)
+        if err then
+          notify(err.message, vim.log.levels.ERROR)
+          return
+        end
+        notify(('Created folder s3://%s/%s'):format(bucket, key))
+        drawer.refresh_node_id(refresh_id)
+      end)
+    end,
+  })
 end
 
-function M.create_file(node, drawer)
+function M.create_file(node, drawer, picker_ref)
   if not ensure_writable() then
     return
   end
@@ -593,175 +808,174 @@ function M.create_file(node, drawer)
     return
   end
 
-  vim.ui.input({ prompt = ('New file in s3://%s/%s: '):format(bucket, prefix) }, function(input)
-    local rel = input and vim.trim(input):gsub('^/+', '') or ''
-    if rel == '' or rel:sub(-1) == '/' then
-      return
-    end
-    local key = prefix .. rel
-    M.ops.create_object(bucket, key, function(err)
-      if err then
-        notify(err.message, vim.log.levels.ERROR)
+  inline_input.open({
+    prompt = ('New file in %s/%s'):format(bucket, prefix),
+    win = drawer.list_win(picker_ref),
+    row_offset = 1,
+    exists = function(val)
+      local clean = val:gsub('^/+', '')
+      return sibling_exists(drawer, refresh_id, clean, false)
+    end,
+    on_confirm = function(input)
+      local rel = input:gsub('^/+', '')
+      if rel == '' or rel:sub(-1) == '/' then
         return
       end
-      notify(('Created s3://%s/%s'):format(bucket, key))
-      drawer.refresh_node_id(refresh_id)
-      local base = key:match('([^/]+)$') or key
-      M.edit({ kind = 'object', bucket = bucket, key = key, name = base, size = 0 }, drawer)
-    end)
-  end)
+      local key = prefix .. rel
+      M.ops.create_object(bucket, key, function(err)
+        if err then
+          notify(err.message, vim.log.levels.ERROR)
+          return
+        end
+        notify(('Created s3://%s/%s'):format(bucket, key))
+        for _, id in ipairs(M.ancestor_node_ids(bucket, key)) do
+          drawer.refresh_node_id(id)
+        end
+        local base = key:match('([^/]+)$') or key
+        M.edit({ kind = 'object', bucket = bucket, key = key, name = base, size = 0 }, drawer)
+      end)
+    end,
+  })
 end
 
-local function list_local_entries(dir, dirs_only)
-  local dirs, files = {}, {}
-  local handle = vim.uv.fs_scandir(dir)
-  if handle then
-    while true do
-      local name, ftype = vim.uv.fs_scandir_next(handle)
-      if not name then
-        break
-      end
-      local full = (dir == '/' and '' or dir) .. '/' .. name
-      if ftype == 'directory' then
-        table.insert(dirs, {
-          label = icons.glyphs.folder_closed .. ' ' .. name .. '/',
-          value = full,
-          is_dir = true,
-        })
-      elseif not dirs_only then
-        local icon = icons.for_file(name)
-        table.insert(files, {
-          label = icon .. ' ' .. name,
-          value = full,
-          is_dir = false,
-        })
-      end
-    end
+function M.rename(node, drawer, picker_ref)
+  if not ensure_writable() then
+    return
   end
-  table.sort(dirs, function(a, b)
-    return a.value < b.value
-  end)
-  table.sort(files, function(a, b)
-    return a.value < b.value
-  end)
-  vim.list_extend(dirs, files)
-  return dirs
-end
+  if node.kind ~= 'object' and node.kind ~= 'prefix' then
+    return
+  end
 
-local function local_parent_path(path)
-  local clean = path:gsub('/+$', '')
-  if clean == '' or clean == '/' then
-    return nil
-  end
-  local parent = vim.fn.fnamemodify(clean, ':h')
-  return parent ~= clean and parent or nil
+  local is_prefix = node.kind == 'prefix'
+  local prefix = is_prefix and ((node.prefix:gsub('/$', '')):match('^(.*/)') or '')
+    or ((node.key or ''):match('^(.*/)') or '')
+  local parent_id = prefix ~= '' and ('s3::prefix::' .. node.bucket .. '/' .. prefix)
+    or ('s3::bucket::' .. node.bucket)
+
+  inline_input.open({
+    prompt = 'Rename',
+    default = node.name,
+    win = drawer.list_win(picker_ref),
+    row_offset = 0,
+    exists = function(val)
+      local clean = val:gsub('^/+', ''):gsub('/+$', '')
+      return sibling_exists(drawer, parent_id, clean, is_prefix, node.name)
+    end,
+    on_confirm = function(input)
+      local name = input:gsub('^/+', ''):gsub('/+$', '')
+      if name == '' or name == node.name then
+        return
+      end
+      local dst_key = is_prefix and (prefix .. name .. '/') or (prefix .. name)
+      local dst_uri = 's3://' .. node.bucket .. '/' .. dst_key
+      M.ops.move(s3_uri(node), dst_uri, is_prefix, function(err)
+        if err then
+          notify(err.message, vim.log.levels.ERROR)
+          return
+        end
+        notify(('Renamed -> %s'):format(dst_uri))
+        for _, id in ipairs(M.ancestor_node_ids(node.bucket, dst_key)) do
+          drawer.refresh_node_id(id)
+        end
+      end)
+    end,
+  })
 end
 
 function M.upload(node, drawer)
   if not ensure_writable() then
     return
   end
-  local bucket, prefix = target_location(node)
+  local bucket, prefix, refresh_id = target_location(node)
   if not bucket then
     notify('Select a bucket or folder to upload into', vim.log.levels.WARN)
     return
   end
 
-  local start_dir = vim.fn.getcwd():gsub('/+$', '')
-  picker.browse({
-    title = ('Upload to s3://%s/%s'):format(bucket, prefix),
-    start_path = start_dir,
-    select_current_label = function(path)
-      return '[✓] Upload this folder (' .. vim.fn.fnamemodify(path, ':t') .. '/)'
-    end,
-    load = function(dir, cb)
-      cb(nil, list_local_entries(dir, false))
-    end,
-    parent_path = local_parent_path,
-    on_select = function(item)
-      local clean = item.value:gsub('/+$', '')
-      local is_dir = item.is_dir == true
+  drawer.pick_local({
+    title = ('UP %s/%s'):format(bucket, prefix),
+    cwd = vim.fn.getcwd(),
+    on_select = function(sel, list_win, done)
+      local clean = sel.path:gsub('/+$', '')
       local base = vim.fn.fnamemodify(clean, ':t')
-
-      vim.ui.input({
-        prompt = ('Upload %s to s3://%s/%s — name: '):format(base, bucket, prefix),
+      inline_input.open({
+        prompt = ('Upload to %s/%s'):format(bucket, prefix),
         default = base,
-      }, function(input)
-        local name = input and vim.trim(input):gsub('^/+', ''):gsub('/+$', '') or ''
-        if name == '' then
-          return
-        end
-        local dest_key = is_dir and (prefix .. name .. '/') or (prefix .. name)
-        notify(('Uploading %s -> s3://%s/%s ...'):format(base, bucket, dest_key))
-
-        M.ops.upload(clean, bucket, dest_key, is_dir, function(err)
-          if err then
-            notify(err.message, vim.log.levels.ERROR)
+        win = list_win,
+        row_offset = 0,
+        exists = function(val)
+          local name = val:gsub('^/+', ''):gsub('/+$', '')
+          return sibling_exists(drawer, refresh_id, name, sel.is_dir)
+        end,
+        on_cancel = done,
+        on_confirm = function(input)
+          local name = input:gsub('^/+', ''):gsub('/+$', '')
+          done()
+          if name == '' then
             return
           end
-          notify(('Uploaded s3://%s/%s'):format(bucket, dest_key))
-          for _, id in ipairs(M.ancestor_node_ids(bucket, dest_key)) do
-            drawer.refresh_node_id(id)
-          end
-        end)
-      end)
+          local dest_key = sel.is_dir and (prefix .. name .. '/') or (prefix .. name)
+          notify(('Uploading %s -> s3://%s/%s ...'):format(base, bucket, dest_key))
+          M.ops.upload(clean, bucket, dest_key, sel.is_dir, function(err)
+            if err then
+              notify(err.message, vim.log.levels.ERROR)
+              return
+            end
+            notify(('Uploaded s3://%s/%s'):format(bucket, dest_key))
+            for _, id in ipairs(M.ancestor_node_ids(bucket, dest_key)) do
+              drawer.refresh_node_id(id)
+            end
+          end)
+        end,
+      })
     end,
   })
 end
 
-function M.download(node)
+function M.download(node, drawer)
   if node.kind ~= 'object' and node.kind ~= 'prefix' and node.kind ~= 'bucket' then
     return
   end
   local start_dir = (config.get().s3.download_dir or vim.fn.getcwd()):gsub('/+$', '')
-  picker.browse({
-    title = 'Download ' .. node.name,
-    start_path = start_dir,
-    select_current_label = function(path)
-      return '[✓] Download into ' .. path
-    end,
-    load = function(dir, cb)
-      cb(nil, list_local_entries(dir, true))
-    end,
-    parent_path = local_parent_path,
-    on_create_dir = function(dir, refresh)
-      vim.ui.input({ prompt = 'New local folder in ' .. dir .. '/: ' }, function(input)
-        local name = input and vim.trim(input):gsub('^/+', ''):gsub('/+$', '') or ''
-        if name == '' then
-          return
-        end
-        local created = dir .. '/' .. name
-        vim.fn.mkdir(created, 'p')
-        refresh(created)
-      end)
-    end,
-    on_select = function(item)
-      local dir = item.value:gsub('/+$', '')
-      vim.fn.mkdir(dir, 'p')
+  drawer.pick_local({
+    title = ('DL %s'):format(node.name),
+    cwd = start_dir,
+    allow_mkdir = true,
+    on_select = function(sel, list_win, done)
+      local dir = sel.is_dir and sel.path:gsub('/+$', '') or vim.fn.fnamemodify(sel.path, ':h')
+      local default_name = node.kind == 'bucket' and node.bucket or node.name
+      inline_input.open({
+        prompt = ('Save in %s/'):format(vim.fn.fnamemodify(dir, ':t')),
+        default = default_name,
+        win = list_win,
+        row_offset = 0,
+        exists = function(val)
+          local clean = val:gsub('^/+', ''):gsub('/+$', '')
+          return clean ~= '' and vim.uv.fs_stat(dir .. '/' .. clean) ~= nil
+        end,
+        on_cancel = done,
+        on_confirm = function(input)
+          local name = input:gsub('^/+', ''):gsub('/+$', '')
+          done()
+          if name == '' then
+            return
+          end
+          vim.fn.mkdir(dir, 'p')
+          local dest = dir .. '/' .. name
+          local key_or_prefix = node.kind == 'object' and node.key
+            or (node.kind == 'prefix' and node.prefix or '')
+          local recursive = node.kind ~= 'object'
 
-      local key_or_prefix, dest, recursive
-      if node.kind == 'object' then
-        key_or_prefix = node.key
-        dest = dir .. '/' .. node.name
-        recursive = false
-      elseif node.kind == 'prefix' then
-        key_or_prefix = node.prefix
-        dest = dir .. '/' .. node.name
-        recursive = true
-      else
-        key_or_prefix = ''
-        dest = dir .. '/' .. node.bucket
-        recursive = true
-      end
-
-      notify(('Downloading %s -> %s ...'):format(s3_uri(node), dest))
-      M.ops.download(node.bucket, key_or_prefix, dest, recursive, function(err)
-        if err then
-          notify(err.message, vim.log.levels.ERROR)
-          return
-        end
-        notify('Downloaded to ' .. dest)
-      end)
+          notify(('Downloading %s -> %s ...'):format(s3_uri(node), dest))
+          M.ops.download(node.bucket, key_or_prefix, dest, recursive, function(err)
+            if err then
+              notify(err.message, vim.log.levels.ERROR)
+              return
+            end
+            notify('Downloaded to ' .. dest)
+          end)
+        end,
+      })
     end,
   })
 end
@@ -870,206 +1084,49 @@ local function refresh_ancestors(drawer, bucket, key)
   end
 end
 
-local function split_s3_browser_path(path)
-  if not path or path == '' then
-    return nil, ''
-  end
-  local bucket, prefix = path:match('^([^/]+)/(.*)$')
-  if not bucket then
-    return path, ''
-  end
-  return bucket, prefix
-end
-
-local function s3_browser_parent(path)
-  if not path or path == '' then
-    return nil
-  end
-  local bucket, prefix = split_s3_browser_path(path)
-  if prefix == '' then
-    return '' -- up from bucket root -> all S3 buckets
-  end
-  local trimmed = prefix:gsub('/$', '')
-  local up_prefix = trimmed:match('^(.*/)') or ''
-  return bucket .. '/' .. up_prefix
-end
-
-local function list_s3_browser_items(path, current_bucket, cb)
-  if path == '' then
-    cli.run({ 's3api', 'list-buckets' }, function(err, data)
-      if err then
-        cb(err.message, nil)
-        return
-      end
-      local buckets = {}
-      for _, b in ipairs((data and data.Buckets) or {}) do
-        table.insert(buckets, b.Name)
-      end
-      table.sort(buckets, function(a, b)
-        if a == current_bucket then
-          return true
-        end
-        if b == current_bucket then
-          return false
-        end
-        return a < b
-      end)
-      local items = {}
-      for _, name in ipairs(buckets) do
-        local suffix = name == current_bucket and ' (current)' or ''
-        table.insert(items, {
-          label = icons.glyphs.bucket .. ' ' .. name .. suffix,
-          value = name .. '/',
-          is_dir = true,
-        })
-      end
-      cb(nil, items)
-    end)
-    return
-  end
-
-  local bucket, prefix = split_s3_browser_path(path)
-  local args = { 's3api', 'list-objects-v2', '--bucket', bucket, '--delimiter', '/' }
-  if prefix ~= '' then
-    vim.list_extend(args, { '--prefix', prefix })
-  end
-  cli.run(args, function(err, data)
-    if err then
-      cb(err.message, nil)
-      return
-    end
-    local items = {}
-    local folders = {}
-    for _, p in ipairs((data and data.CommonPrefixes) or {}) do
-      if p.Prefix and p.Prefix ~= prefix then
-        table.insert(folders, p.Prefix)
-      end
-    end
-    table.sort(folders)
-    for _, f in ipairs(folders) do
-      local base = f:gsub('/$', ''):match('([^/]+)$') or f
-      table.insert(items, {
-        label = icons.glyphs.folder_closed .. ' ' .. base .. '/',
-        value = bucket .. '/' .. f,
-        is_dir = true,
-      })
-    end
-
-    local files = {}
-    for _, obj in ipairs((data and data.Contents) or {}) do
-      if obj.Key and obj.Key ~= prefix then
-        table.insert(files, obj)
-      end
-    end
-    table.sort(files, function(a, b)
-      return a.Key < b.Key
-    end)
-    for _, obj in ipairs(files) do
-      local base = obj.Key:match('([^/]+)$') or obj.Key
-      local icon = icons.for_file(base)
-      table.insert(items, {
-        label = icon .. ' ' .. base,
-        value = bucket .. '/' .. prefix,
-        is_dir = false,
-        existing_name = base,
-      })
-    end
-    cb(nil, items)
-  end)
-end
-
---- Unified S3 floating browser for Move/Copy:
---- Starts in the node's current folder; h walks up (folder -> bucket -> all buckets);
---- l enters buckets/folders or selects `[✓] Select here` / existing file (with overwrite warning).
----@param action_label string
----@param node table
----@param on_select fun(dst_bucket: string, dst_key: string, dst_uri: string)
-local function pick_destination(action_label, node, on_select)
+local function pick_destination(action_label, node, drawer, on_select)
   local is_prefix = node.kind == 'prefix'
-  local cur_prefix = ''
-  if is_prefix then
-    local trimmed = (node.prefix or ''):gsub('/$', '')
-    cur_prefix = trimmed:match('^(.*/)') or ''
-  else
-    cur_prefix = (node.key or ''):match('^(.*/)') or ''
-  end
+  local expand_ids = { 's3::root' }
+  vim.list_extend(expand_ids, M.ancestor_node_ids(node.bucket, is_prefix and node.prefix or node.key))
+  local focus_id = expand_ids[#expand_ids]
 
-  local function prompt_name(bucket, prefix, existing_name)
-    local location = 's3://' .. bucket .. '/' .. prefix
-    local default_val = existing_name or node.name
-    local prompt = existing_name
-        and ('WARNING: keeping "%s" will OVERWRITE %s%s! Name: '):format(existing_name, location, existing_name)
-      or ('%s to %s — name: '):format(action_label, location)
-
-    vim.ui.input({
-      prompt = prompt,
-      default = default_val,
-    }, function(input)
-      local name = input and vim.trim(input):gsub('^/+', ''):gsub('/+$', '') or ''
-      if name == '' then
+  drawer.pick_s3_destination({
+    title = ('%s [%s]'):format(action_label:upper(), node.name),
+    expand_ids = expand_ids,
+    focus_id = focus_id,
+    on_create = function(target_node, picker_ref)
+      M.create(target_node, drawer, picker_ref)
+    end,
+    on_select = function(picked, list_win, done)
+      local dst_bucket, dst_prefix, parent_id = target_location(picked)
+      if not dst_bucket then
+        done()
         return
       end
-      local dst_key = is_prefix and (prefix .. name .. '/') or (prefix .. name)
-      local dst_uri = 's3://' .. bucket .. '/' .. dst_key
-      on_select(bucket, dst_key, dst_uri)
-    end)
-  end
+      local default_name = picked.kind == 'object' and picked.name or node.name
+      local row_offset = picked.kind == 'object' and 0 or 1
 
-  picker.browse({
-    title = action_label,
-    start_path = node.bucket .. '/' .. cur_prefix,
-    format_title = function(path)
-      return path == '' and 'S3 Buckets' or ('s3://' .. path)
-    end,
-    select_current_label = function(path)
-      if path == '' then
-        return nil
-      end
-      return '[✓] Select here (s3://' .. path .. ')'
-    end,
-    load = function(path, cb)
-      list_s3_browser_items(path, node.bucket, cb)
-    end,
-    parent_path = s3_browser_parent,
-    on_create_dir = function(path, refresh)
-      if path == '' then
-        vim.ui.input({ prompt = 'New S3 bucket name: ' }, function(input)
-          local name = input and vim.trim(input) or ''
+      inline_input.open({
+        prompt = ('%s -> %s/%s'):format(action_label, dst_bucket, dst_prefix),
+        default = default_name,
+        win = list_win,
+        row_offset = row_offset,
+        exists = function(val)
+          local clean = val:gsub('^/+', ''):gsub('/+$', '')
+          return sibling_exists(drawer, parent_id, clean, is_prefix)
+        end,
+        on_cancel = done,
+        on_confirm = function(input)
+          local name = input:gsub('^/+', ''):gsub('/+$', '')
+          done()
           if name == '' then
             return
           end
-          M.ops.create_bucket(name, function(err)
-            if err then
-              notify(err.message, vim.log.levels.ERROR)
-              return
-            end
-            refresh(name .. '/')
-          end)
-        end)
-        return
-      end
-      local bucket, prefix = split_s3_browser_path(path)
-      vim.ui.input({ prompt = ('New folder in s3://%s/%s: '):format(bucket, prefix) }, function(folder_in)
-        local clean = folder_in and vim.trim(folder_in):gsub('^/+', ''):gsub('/+$', '') or ''
-        if clean == '' then
-          return
-        end
-        local new_prefix = prefix .. clean .. '/'
-        M.ops.create_object(bucket, new_prefix, function(err)
-          if err then
-            notify(err.message, vim.log.levels.ERROR)
-            return
-          end
-          refresh(bucket .. '/' .. new_prefix)
-        end)
-      end)
-    end,
-    on_select = function(item)
-      local bucket, prefix = split_s3_browser_path(item.value)
-      if not bucket then
-        return
-      end
-      prompt_name(bucket, prefix, item.existing_name)
+          local dst_key = is_prefix and (dst_prefix .. name .. '/') or (dst_prefix .. name)
+          local dst_uri = 's3://' .. dst_bucket .. '/' .. dst_key
+          on_select(dst_bucket, dst_key, dst_uri)
+        end,
+      })
     end,
   })
 end
@@ -1083,7 +1140,7 @@ function M.move(node, drawer)
   end
 
   local is_prefix = node.kind == 'prefix'
-  pick_destination('Move', node, function(dst_bucket, dst_key, dst_uri)
+  pick_destination('Move', node, drawer, function(dst_bucket, dst_key, dst_uri)
     if dst_uri == s3_uri(node) then
       return
     end
@@ -1107,7 +1164,7 @@ function M.copy(node, drawer)
     return
   end
 
-  pick_destination('Copy', node, function(dst_bucket, dst_key, dst_uri)
+  pick_destination('Copy', node, drawer, function(dst_bucket, dst_key, dst_uri)
     if dst_uri == s3_uri(node) then
       return
     end

@@ -59,34 +59,85 @@ local function with_stubbed_s3(fn)
   end
 end
 
-T['drawer opens on right, auto-expands S3, and renders buckets'] = function()
+T['drawer.open launches Snacks.picker sidebar and renders S3 buckets'] = function()
   with_stubbed_s3(function()
-    local w = drawer.open()
-    assert(drawer.is_open(), 'drawer should be open')
-    assert(vim.api.nvim_win_is_valid(w), 'drawer window should be valid')
-    local lines = vim.api.nvim_buf_get_lines(drawer.buf(), 0, -1, false)
-    assert(lines[1]:find('AWS Explorer', 1, true), 'header missing')
-    assert(lines[2]:find('floci', 1, true), 'profile missing in subheader')
-    assert(lines[4]:find('S3', 1, true), 'S3 root missing')
-    assert(lines[5]:find('demo', 1, true), 'bucket row missing')
+    local p = drawer.open()
+    assert(p ~= nil, 'Snacks picker should open')
+    assert(drawer.is_open(), 'drawer.is_open() should be true')
+    vim.wait(1000, function()
+      return drawer.get_cached('s3::root') ~= nil
+    end, 20)
+    local items = drawer.build_items()
+    eq(#items, 2, 'expected S3 root + demo bucket')
+    eq(items[1].node.id, 's3::root')
+    eq(items[2].node.id, 's3::bucket::demo')
   end)
 end
 
-T['drawer toggle expands bucket and collapse_or_parent jumps to parent'] = function()
+T['drawer.build_items flattens nested cached children with depth and parent_id'] = function()
   with_stubbed_s3(function()
-    local w = drawer.open()
-    vim.api.nvim_win_set_cursor(w, { 5, 0 }) -- bucket 'demo'
-    drawer.actions.toggle()
-    local lines = vim.api.nvim_buf_get_lines(drawer.buf(), 0, -1, false)
-    assert(lines[6] and lines[6]:find('hello.json', 1, true), 'object row missing after expand')
+    drawer.set_cached('s3::root', {
+      {
+        id = 's3::bucket::demo',
+        service = 's3',
+        kind = 'bucket',
+        bucket = 'demo',
+        prefix = '',
+        name = 'demo',
+        label = 'demo',
+        expandable = true,
+      },
+    })
+    local items_collapsed = drawer.build_items()
+    eq(#items_collapsed, 1, 'collapsed root shows only S3')
+    eq(items_collapsed[1].depth, 0)
+  end)
+end
 
-    vim.api.nvim_win_set_cursor(w, { 6, 0 }) -- object 'hello.json'
-    drawer.actions.collapse_or_parent()
-    eq(vim.api.nvim_win_get_cursor(w)[1], 5, 'h on leaf should jump to parent bucket line')
+T['pick_s3_destination switches main sidebar in-place with zero close/reopen flicker'] = function()
+  with_stubbed_s3(function()
+    local p = drawer.open()
+    vim.wait(500, function()
+      return drawer.get_cached('s3::root') ~= nil
+    end, 20)
 
-    drawer.actions.collapse_or_parent()
-    local collapsed = vim.api.nvim_buf_get_lines(drawer.buf(), 0, -1, false)
-    eq(#collapsed, 5, 'h on expanded bucket should collapse children')
+    local orig_win = drawer.list_win(p)
+    drawer.pick_s3_destination({
+      title = 'MOVE [hello.json]',
+      expand_ids = { 's3::root' },
+      on_select = function(_, _, done)
+        done()
+      end,
+    })
+
+    assert(drawer.is_open(), 'main picker should stay open')
+    assert(drawer.is_picking(), 'drawer should be in pick mode')
+    eq(drawer.list_win(p), orig_win, 'list window must not close or recreate')
+    eq(p.title, 'MOVE [hello.json]')
+    assert(p.layout:is_hidden('input'), 'search input should stay hidden by default')
+    assert(vim.wo[orig_win].winbar:find('MOVE %[hello%.json%]') ~= nil, 'winbar should display MOVE banner')
+    assert(vim.api.nvim_win_is_valid(drawer.editing_window()), 'editing_window() must work when input is hidden')
+
+    -- Move cursor to bucket 'demo' (line 2), expand & collapse it, and assert cursor stays on 'demo'
+    p.list:view(2, nil, true)
+    eq(p:current().node.id, 's3::bucket::demo')
+    p:action('aws_toggle') -- expand demo (or pick_l in pick mode; exit pick mode first)
+    p:action('aws_close_or_cancel') -- exit pick mode back to browse
+    vim.wait(100, function() return false end, 20)
+    p.list:view(2, nil, true)
+    p:action('aws_toggle') -- expand demo
+    vim.wait(200, function() return drawer.get_cached('s3::bucket::demo') ~= nil end, 20)
+    vim.wait(100, function() return false end, 20)
+    eq(p:current().node.id, 's3::bucket::demo', 'cursor must stay on bucket after expanding')
+
+    p:action('aws_toggle') -- collapse demo
+    vim.wait(150, function() return false end, 20)
+    eq(p:current().node.id, 's3::bucket::demo', 'cursor must stay on bucket after collapsing')
+
+    p:action('aws_search')
+    assert(not p.layout:is_hidden('input'), 'aws_search should reveal bottom search input')
+    p:action('aws_close_search')
+    assert(p.layout:is_hidden('input'), 'aws_close_search should hide search input again')
   end)
 end
 

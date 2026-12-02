@@ -3,11 +3,11 @@ local state = require('aws-explorer.state')
 local cli = require('aws-explorer.cli')
 local icons = require('aws-explorer.ui.icons')
 local popup = require('aws-explorer.ui.popup')
+local inline_input = require('aws-explorer.ui.inline_input')
 local services = require('aws-explorer.services')
 
 local M = {}
 
-local NS = vim.api.nvim_create_namespace('aws_explorer_drawer')
 local COMMON_REGIONS = {
   'us-east-1',
   'us-east-2',
@@ -21,22 +21,26 @@ local COMMON_REGIONS = {
   'Custom...',
 }
 
-local buf = nil
-local win = nil
+local main_picker = nil
+local active_picker = nil
+local pick_session = nil
 local expanded = {}
 local cache = {}
 local loading = {}
 local errors = {}
-local line_nodes = {}
-local filter_query = ''
+local search_index = nil
+local search_scope = nil
+local search_truncated = false
+local search_loading = false
+local search_mode = false
+local refresh_picker_view
 
 local function setup_highlights()
   local defs = {
-    AwsExplorerHeader = { link = 'Title', default = true },
-    AwsExplorerSubheader = { link = 'Comment', default = true },
+    AwsExplorerWinbar = { link = 'Title', default = true },
     AwsExplorerLocalBadge = { link = 'DiagnosticOk', default = true },
     AwsExplorerReadOnlyBadge = { link = 'DiagnosticWarn', default = true },
-    AwsExplorerSeparator = { link = 'WinSeparator', default = true },
+    AwsExplorerPickWinbar = { link = 'DiagnosticWarn', default = true },
     AwsExplorerChevron = { link = 'Comment', default = true },
     AwsExplorerService = { link = 'Function', default = true },
     AwsExplorerBucket = { link = 'Directory', default = true },
@@ -61,23 +65,272 @@ local function setup_highlights()
   end
 end
 
+local function require_snacks()
+  local ok, Snacks = pcall(require, 'snacks')
+  if not ok or not Snacks or not Snacks.picker then
+    vim.notify('aws-explorer.nvim requires folke/snacks.nvim', vim.log.levels.ERROR, { title = 'AWS Explorer' })
+    return nil
+  end
+  return Snacks
+end
+
+local function sidebar_layout()
+  local drawer_cfg = config.get().ui.drawer or {}
+  return {
+    hidden = { 'input' },
+    preview = false,
+    layout = {
+      backdrop = false,
+      width = drawer_cfg.width or 38,
+      min_width = 28,
+      height = 0,
+      position = drawer_cfg.position == 'left' and 'left' or 'right',
+      border = 'none',
+      box = 'vertical',
+      { win = 'list', border = 'none' },
+      { win = 'input', height = 1, border = 'top', title = ' Search ', title_pos = 'left' },
+    },
+  }
+end
+
+local function build_winbar(override_title)
+  if type(override_title) == 'string' and override_title ~= '' then
+    local max_len = math.max(14, (config.get().ui.drawer.width or 38) - 12)
+    local label = override_title
+    if #label > max_len then
+      local verb, rest = label:match('^(%S+%s+)(.+)$')
+      if verb and rest and #verb < max_len - 2 then
+        local keep = max_len - #verb - 1
+        label = verb .. '…' .. rest:sub(-keep)
+      else
+        label = '…' .. label:sub(-(max_len - 1))
+      end
+    end
+    local safe = label:gsub('%%', '%%%%')
+    return ('%%#AwsExplorerPickWinbar# %s %%<%%= l · Esc %%*'):format(safe)
+  end
+  local ctx = state.context()
+  if search_mode then
+    local label = (search_scope and search_scope.label or (ctx.profile or 'default')):gsub('%%', '%%%%')
+    local count
+    if search_loading then
+      count = 'indexing... '
+    elseif search_index then
+      count = tostring(#search_index) .. (search_truncated and '+ ' or ' ')
+    else
+      count = ''
+    end
+    return ('%%#AwsExplorerWinbar# 󰍉 %s %%=%%#AwsExplorerMeta#%s%%*'):format(label, count)
+  end
+  local badge = ''
+  if ctx.endpoint_url and ctx.endpoint_url ~= '' then
+    badge = ' %#AwsExplorerLocalBadge#' .. icons.glyphs.local_badge .. '%*'
+  elseif ctx.read_only then
+    badge = ' %#AwsExplorerReadOnlyBadge#󰌾%*'
+  end
+  local prof = (ctx.profile or 'default'):gsub('%%', '%%%%')
+  local region = (ctx.region or 'unset'):gsub('%%', '%%%%')
+  return ('%%#AwsExplorerWinbar# %s %s %%=%%#AwsExplorerMeta#%s%%*%s '):format(
+    icons.glyphs.aws,
+    prof,
+    region,
+    badge
+  )
+end
+
+local function picker_alive(p)
+  return p ~= nil and not p.closed
+end
+
+local function set_list_winbar(picker, override_title)
+  if not (picker and picker.list and picker.list.win and vim.api.nvim_win_is_valid(picker.list.win.win)) then
+    return
+  end
+  vim.wo[picker.list.win.win].winbar = build_winbar(override_title)
+end
+
+local function warm_search_index(picker, scope)
+  if search_index and search_scope and scope and search_scope.key == scope.key then
+    return
+  end
+  if search_loading then
+    return
+  end
+  services.load_defaults()
+  local s3 = services.get('s3')
+  if not (s3 and s3.fetch_search_index) then
+    return
+  end
+  search_scope = scope
+  search_index = nil
+  search_truncated = false
+  search_loading = true
+  s3.fetch_search_index(scope, function(items, truncated)
+    search_loading = false
+    search_index = items or {}
+    search_truncated = truncated == true
+    if search_truncated then
+      vim.notify(
+        ('Search in %s capped at 1000 keys; narrow to a subfolder for full results'):format(scope.label),
+        vim.log.levels.WARN,
+        { title = 'AWS Explorer' }
+      )
+    end
+    if picker_alive(picker) then
+      set_list_winbar(picker, pick_session and pick_session.title or nil)
+      picker:find({ refresh = true })
+    end
+  end)
+end
+
+local function open_search(picker, override_title)
+  if not picker_alive(picker) then
+    return
+  end
+  local is_main = (picker == main_picker)
+  if is_main then
+    services.load_defaults()
+    local s3 = services.get('s3')
+    local cur = picker:current()
+    local scope = (s3 and s3.search_scope) and s3.search_scope(cur and cur.node) or nil
+    if scope and scope.broad then
+      local bucket_count = cache['s3::root'] and #cache['s3::root'] or 0
+      local msg = bucket_count > 0
+          and ('Search across ALL %d S3 buckets? (May scan many objects)'):format(bucket_count)
+        or 'Search across ALL S3 buckets? (May scan many objects)'
+      if vim.fn.confirm(msg, '&Yes\n&No', 2) ~= 1 then
+        return
+      end
+    end
+    search_mode = true
+    if scope then
+      warm_search_index(picker, scope)
+    end
+  end
+  if picker.layout and picker.layout:is_hidden('input') then
+    picker:toggle('input', { enable = true, focus = true })
+  else
+    picker:focus('input')
+  end
+  if is_main and search_index then
+    picker:find({ refresh = true })
+  end
+  vim.schedule(function()
+    if picker_alive(picker) then
+      set_list_winbar(picker, override_title or (pick_session and pick_session.title or nil))
+      vim.cmd('startinsert!')
+    end
+  end)
+end
+
+local function close_search(picker, override_title)
+  if not picker_alive(picker) then
+    return
+  end
+  pcall(vim.cmd, 'stopinsert')
+  local is_main = (picker == main_picker)
+  if is_main then
+    search_mode = false
+  end
+  if picker.input and picker.input.set then
+    pcall(function()
+      picker.input:set('', '')
+    end)
+  end
+  if picker.layout and not picker.layout:is_hidden('input') then
+    picker:toggle('input', { enable = false })
+  end
+  if is_main then
+    picker:find({ refresh = true })
+  end
+  picker:focus('list')
+  vim.schedule(function()
+    if picker_alive(picker) then
+      set_list_winbar(picker, override_title or (pick_session and pick_session.title or nil))
+    end
+  end)
+end
+
+local function tag_panel_buffers(picker)
+  for _, part in ipairs({ picker.list, picker.input }) do
+    if part and part.win and part.win.buf and vim.api.nvim_buf_is_valid(part.win.buf) then
+      vim.b[part.win.buf].panel_zone = 'right'
+      vim.b[part.win.buf].panel_type = 'aws'
+    end
+  end
+end
+
+local function build_title()
+  local ctx = state.context()
+  local badge = ''
+  if ctx.endpoint_url and ctx.endpoint_url ~= '' then
+    badge = ' ' .. icons.glyphs.local_badge .. ' LOCAL'
+  elseif ctx.read_only then
+    badge = ' [RO]'
+  end
+  return ('%s AWS [%s · %s]%s'):format(
+    icons.glyphs.aws,
+    ctx.profile or 'default',
+    ctx.region or 'unset',
+    badge
+  )
+end
+
 function M.is_open()
-  return win ~= nil and vim.api.nvim_win_is_valid(win) and buf ~= nil and vim.api.nvim_buf_is_valid(buf)
+  return picker_alive(main_picker)
 end
 
-function M.win()
-  return M.is_open() and win or nil
+function M.is_picking()
+  return pick_session ~= nil
 end
 
-function M.buf()
-  return (buf and vim.api.nvim_buf_is_valid(buf)) and buf or nil
+local function apply_picker_chrome(picker)
+  if not picker_alive(picker) then
+    return
+  end
+  local title = pick_session and pick_session.title or build_title()
+  pcall(function()
+    picker.title = title
+    picker:update_titles()
+  end)
+  set_list_winbar(picker, pick_session and pick_session.title or nil)
 end
 
---- Find a suitable non-drawer editing window for opening previews or s3:// buffers.
+local function exit_pick_mode(picker)
+  if not pick_session then
+    return
+  end
+  pick_session = nil
+  local p = picker or main_picker
+  apply_picker_chrome(p)
+  refresh_picker_view(p)
+end
+
+function M.list_win(picker)
+  local p = picker or active_picker or main_picker
+  if p and p.list and p.list.win and vim.api.nvim_win_is_valid(p.list.win.win) then
+    return p.list.win.win
+  end
+  return vim.api.nvim_get_current_win()
+end
+
+--- Find a suitable non-sidebar editing window for opening previews or s3:// buffers.
 ---@return integer
 function M.editing_window()
+  local skip = {}
+  for _, p in ipairs({ main_picker, active_picker }) do
+    if p then
+      if p.list and p.list.win and p.list.win.win then
+        skip[p.list.win.win] = true
+      end
+      if p.input and p.input.win and p.input.win.win then
+        skip[p.input.win.win] = true
+      end
+    end
+  end
+
   for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
-    if w ~= win and vim.api.nvim_win_is_valid(w) then
+    if not skip[w] and vim.api.nvim_win_is_valid(w) then
       local cfg = vim.api.nvim_win_get_config(w)
       local b = vim.api.nvim_win_get_buf(w)
       if cfg.relative == '' and vim.bo[b].buftype == '' then
@@ -86,7 +339,7 @@ function M.editing_window()
     end
   end
   for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
-    if w ~= win and vim.api.nvim_win_is_valid(w) then
+    if not skip[w] and vim.api.nvim_win_is_valid(w) then
       local cfg = vim.api.nvim_win_get_config(w)
       if cfg.relative == '' then
         return w
@@ -95,15 +348,6 @@ function M.editing_window()
   end
   vim.cmd('topleft vsplit')
   return vim.api.nvim_get_current_win()
-end
-
----@return table|nil
-function M.current_node()
-  if not M.is_open() then
-    return nil
-  end
-  local lnum = vim.api.nvim_win_get_cursor(win)[1]
-  return line_nodes[lnum]
 end
 
 ---@param node_id string
@@ -125,15 +369,65 @@ function M.invalidate(node_id)
   errors[node_id] = nil
 end
 
+---@param node_id string
+---@return boolean
+function M.is_expanded(node_id)
+  return expanded[node_id] == true
+end
+
 function M.clear_all_cache()
   cache = {}
   loading = {}
   errors = {}
+  search_index = nil
+  search_scope = nil
+  search_truncated = false
+  search_loading = false
+  search_mode = false
 end
 
-local function fetch_node(node)
+refresh_picker_view = function(picker, focus_node_id)
+  local p = picker or active_picker or main_picker
+  if not picker_alive(p) then
+    return
+  end
+  local target_id = focus_node_id
+  if not target_id then
+    local cur = p:current()
+    target_id = cur and cur.node and cur.node.id or nil
+  end
+  local saved_top = p.list and p.list.top or nil
+  if p.list and p.list.set_target then
+    p.list:set_target()
+  end
+  p:find({
+    refresh = true,
+    on_done = function()
+      vim.schedule(function()
+        if not target_id or not picker_alive(p) then
+          return
+        end
+        for item, idx in p:iter() do
+          if item.node and item.node.id == target_id then
+            p.list:view(idx, saved_top, true)
+            break
+          end
+        end
+      end)
+    end,
+  })
+end
+
+function M.render(picker, focus_node_id)
+  refresh_picker_view(picker, focus_node_id)
+end
+
+local function fetch_node(node, picker, on_done)
   local svc = services.get(node.service)
   if not svc or not svc.fetch_children then
+    if on_done then
+      on_done()
+    end
     return
   end
   if loading[node.id] then
@@ -141,7 +435,7 @@ local function fetch_node(node)
   end
   loading[node.id] = true
   errors[node.id] = nil
-  M.render()
+  refresh_picker_view(picker, node.id)
 
   svc.fetch_children(node, function(err, children)
     loading[node.id] = nil
@@ -151,339 +445,233 @@ local function fetch_node(node)
       cache[node.id] = children or {}
       errors[node.id] = nil
     end
-    M.render()
+    refresh_picker_view(picker, node.id)
+    if on_done then
+      on_done()
+    end
   end)
+end
+
+local function find_node_by_id(node_id)
+  services.load_defaults()
+  for _, svc in ipairs(services.all()) do
+    local root = svc.root_node()
+    if root.id == node_id then
+      return root
+    end
+  end
+  for _, children in pairs(cache) do
+    for _, child in ipairs(children) do
+      if child.id == node_id then
+        return child
+      end
+    end
+  end
+  return nil
 end
 
 ---@param node_id string
 function M.refresh_node_id(node_id)
   cache[node_id] = nil
   errors[node_id] = nil
+  search_index = nil
   if not expanded[node_id] then
-    M.render()
+    refresh_picker_view()
     return
   end
-  for _, n in pairs(line_nodes) do
-    if n.id == node_id then
-      fetch_node(n)
+  local node = find_node_by_id(node_id)
+  if node then
+    fetch_node(node, active_picker or main_picker)
+  else
+    refresh_picker_view()
+  end
+end
+
+--- Build flat Snacks.picker items representing the currently expanded AWS tree.
+---@return table[]
+function M.build_items()
+  services.load_defaults()
+  local items = {}
+
+  local function append(node, depth, parent_id)
+    local search_text = table.concat({
+      node.bucket or '',
+      node.key or node.prefix or '',
+      node.label or node.name or '',
+    }, ' ')
+
+    table.insert(items, {
+      text = vim.trim(search_text),
+      node = node,
+      depth = depth,
+      parent_id = parent_id,
+    })
+
+    if not (node.expandable and expanded[node.id]) then
       return
     end
+
+    if loading[node.id] then
+      table.insert(items, {
+        text = 'loading',
+        node = {
+          id = node.id .. '::loading',
+          kind = 'loading',
+          label = 'loading...',
+          icon = icons.glyphs.loading,
+          icon_hl = 'AwsExplorerLoading',
+          hl = 'AwsExplorerLoading',
+        },
+        depth = depth + 1,
+        parent_id = node.id,
+      })
+      return
+    end
+
+    if errors[node.id] then
+      table.insert(items, {
+        text = 'error ' .. errors[node.id],
+        node = {
+          id = node.id .. '::error',
+          kind = 'error',
+          label = errors[node.id]:gsub('\n', ' '),
+          icon = icons.glyphs.error,
+          icon_hl = 'AwsExplorerError',
+          hl = 'AwsExplorerError',
+        },
+        depth = depth + 1,
+        parent_id = node.id,
+      })
+      return
+    end
+
+    local children = cache[node.id]
+    if not children then
+      return
+    end
+
+    if #children == 0 then
+      table.insert(items, {
+        text = '(empty)',
+        node = {
+          id = node.id .. '::empty',
+          kind = 'empty',
+          label = '(empty)',
+          icon = icons.glyphs.empty,
+          icon_hl = 'AwsExplorerMeta',
+          hl = 'AwsExplorerMeta',
+        },
+        depth = depth + 1,
+        parent_id = node.id,
+      })
+      return
+    end
+
+    for _, child in ipairs(children) do
+      append(child, depth + 1, node.id)
+    end
   end
+
   for _, svc in ipairs(services.all()) do
-    local root = svc.root_node()
-    if root.id == node_id then
-      fetch_node(root)
-      return
-    end
+    append(svc.root_node(), 0, nil)
   end
-  M.render()
+
+  return items
 end
 
-local function matches_filter(node)
-  if filter_query == '' or node.kind == 'service' or node.kind == 'load_more' then
-    return true
+local function format_tree_item(item)
+  local node = item.node
+  local ret = {}
+  local indent = string.rep('  ', item.depth or 0)
+  if indent ~= '' then
+    table.insert(ret, { indent, 'SnacksPickerTree' })
   end
-  local hay = ((node.label or node.name or '') .. ' ' .. (node.key or node.prefix or '')):lower()
-  if hay:find(filter_query, 1, true) then
-    return true
+
+  if node.expandable then
+    local is_open = expanded[node.id] or item.search_open
+    local chev = (is_open and icons.glyphs.expanded or icons.glyphs.collapsed) .. ' '
+    table.insert(ret, { chev, 'AwsExplorerChevron' })
+  else
+    table.insert(ret, { '  ', 'SnacksPickerTree' })
   end
-  -- Keep expanded containers visible if any cached descendant matches
-  if node.expandable and expanded[node.id] and cache[node.id] then
-    for _, child in ipairs(cache[node.id]) do
-      if matches_filter(child) then
-        return true
-      end
+
+  if node.icon and node.icon ~= '' then
+    local icon = node.icon
+    if node.kind == 'prefix' and (expanded[node.id] or item.search_open) then
+      icon = icons.glyphs.folder_open
     end
-  end
-  return false
-end
-
----@param lines string[]
----@param highlights table[]
----@param virt_texts table[]
----@param node table
----@param depth integer
----@param parent_line? integer
-local function append_node(lines, highlights, virt_texts, node, depth, parent_line)
-  local indent = string.rep('  ', depth)
-  local chevron = '  '
-  if node.expandable then
-    chevron = (expanded[node.id] and icons.glyphs.expanded or icons.glyphs.collapsed) .. ' '
+    table.insert(ret, { icon .. ' ', node.icon_hl or 'AwsExplorerFile' })
   end
 
-  local icon = node.icon or ''
-  local icon_part = icon ~= '' and (icon .. ' ') or ''
-  local label = node.label or node.name or ''
-  local text = indent .. chevron .. icon_part .. label
-
-  table.insert(lines, text)
-  local lnum = #lines
-  line_nodes[lnum] = vim.tbl_extend('force', {}, node, {
-    depth = depth,
-    parent_line = parent_line,
-  })
-
-  local col = #indent
-  if node.expandable then
-    table.insert(highlights, { lnum - 1, col, col + #chevron, 'AwsExplorerChevron' })
-  end
-  col = col + #chevron
-  if icon_part ~= '' and node.icon_hl then
-    table.insert(highlights, { lnum - 1, col, col + #icon, node.icon_hl })
-  end
-  col = col + #icon_part
-  if node.hl then
-    table.insert(highlights, { lnum - 1, col, col + #label, node.hl })
-  end
+  table.insert(ret, { node.label or node.name or '', node.hl or 'AwsExplorerFile' })
 
   if node.meta and node.meta ~= '' then
-    table.insert(virt_texts, { lnum - 1, node.meta, node.meta_hl or 'AwsExplorerMeta' })
-  end
-
-  if not (node.expandable and expanded[node.id]) then
-    return
-  end
-
-  if loading[node.id] then
-    local ltext = string.rep('  ', depth + 1) .. icons.glyphs.loading .. ' loading...'
-    table.insert(lines, ltext)
-    table.insert(highlights, { #lines - 1, 0, #ltext, 'AwsExplorerLoading' })
-    line_nodes[#lines] = { id = node.id .. '::loading', kind = 'loading', parent_line = lnum, depth = depth + 1 }
-    return
-  end
-
-  if errors[node.id] then
-    local etext = string.rep('  ', depth + 1) .. icons.glyphs.error .. ' ' .. errors[node.id]:gsub('\n', ' ')
-    table.insert(lines, etext)
-    table.insert(highlights, { #lines - 1, 0, #etext, 'AwsExplorerError' })
-    line_nodes[#lines] = { id = node.id .. '::error', kind = 'error', parent_line = lnum, depth = depth + 1 }
-    return
-  end
-
-  local children = cache[node.id]
-  if not children then
-    return
-  end
-
-  if #children == 0 then
-    local empty_text = string.rep('  ', depth + 1) .. icons.glyphs.empty .. ' (empty)'
-    table.insert(lines, empty_text)
-    table.insert(highlights, { #lines - 1, 0, #empty_text, 'AwsExplorerMeta' })
-    line_nodes[#lines] = { id = node.id .. '::empty', kind = 'empty', parent_line = lnum, depth = depth + 1 }
-    return
-  end
-
-  for _, child in ipairs(children) do
-    if matches_filter(child) then
-      append_node(lines, highlights, virt_texts, child, depth + 1, lnum)
-    end
-  end
-end
-
-function M.render()
-  if not (buf and vim.api.nvim_buf_is_valid(buf)) then
-    return
-  end
-
-  services.load_defaults()
-  local ctx = state.context()
-  local width = M.is_open() and vim.api.nvim_win_get_width(win) or (config.get().ui.drawer.width or 38)
-
-  local lines = {}
-  local highlights = {}
-  local virt_texts = {}
-  line_nodes = {}
-
-  -- Header
-  local title = ' ' .. icons.glyphs.aws .. ' AWS Explorer'
-  table.insert(lines, title)
-  table.insert(highlights, { 0, 0, #title, 'AwsExplorerHeader' })
-  if ctx.endpoint_url and ctx.endpoint_url ~= '' then
-    table.insert(virt_texts, { 0, icons.glyphs.local_badge .. ' LOCAL', 'AwsExplorerLocalBadge' })
-  elseif ctx.read_only then
-    table.insert(virt_texts, { 0, 'RO', 'AwsExplorerReadOnlyBadge' })
-  end
-
-  local sub = (' %s %s  %s %s'):format(
-    icons.glyphs.profile,
-    ctx.profile or 'default',
-    icons.glyphs.region,
-    ctx.region or 'unset'
-  )
-  table.insert(lines, sub)
-  table.insert(highlights, { 1, 0, #sub, 'AwsExplorerSubheader' })
-  if filter_query ~= '' then
-    table.insert(virt_texts, { 1, '/' .. filter_query, 'AwsExplorerMore' })
-  end
-
-  local sep = string.rep('─', math.max(10, width - 2))
-  table.insert(lines, sep)
-  table.insert(highlights, { 2, 0, #sep, 'AwsExplorerSeparator' })
-
-  for _, svc in ipairs(services.all()) do
-    local root = svc.root_node()
-    append_node(lines, highlights, virt_texts, root, 0, nil)
-  end
-
-  local cursor = M.is_open() and vim.api.nvim_win_get_cursor(win) or nil
-
-  vim.bo[buf].modifiable = true
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-  vim.bo[buf].modifiable = false
-
-  vim.api.nvim_buf_clear_namespace(buf, NS, 0, -1)
-  for _, hl in ipairs(highlights) do
-    pcall(vim.api.nvim_buf_set_extmark, buf, NS, hl[1], hl[2], {
-      end_col = hl[3],
-      hl_group = hl[4],
-    })
-  end
-  for _, vt in ipairs(virt_texts) do
-    pcall(vim.api.nvim_buf_set_extmark, buf, NS, vt[1], 0, {
-      virt_text = { { vt[2] .. ' ', vt[3] } },
+    table.insert(ret, {
+      col = 0,
+      virt_text = { { node.meta .. ' ', node.meta_hl or 'AwsExplorerMeta' } },
       virt_text_pos = 'right_align',
     })
   end
 
-  if cursor and M.is_open() then
-    local max_line = math.max(1, #lines)
-    local target = math.min(cursor[1], max_line)
-    pcall(vim.api.nvim_win_set_cursor, win, { target, 0 })
+  return ret
+end
+
+local function jump_to_parent(picker)
+  local item = picker:current()
+  if not item or not item.parent_id then
+    return
+  end
+  for it, idx in picker:iter() do
+    if it.node and it.node.id == item.parent_id then
+      picker.list:view(idx)
+      return
+    end
   end
 end
 
-M.actions = {}
-
-function M.actions.toggle()
-  local node = M.current_node()
-  if not node then
-    return
-  end
-
-  if node.kind == 'load_more' then
-    local svc = services.get(node.service)
-    if svc and svc.load_more then
-      svc.load_more(node, M)
-    end
-    return
-  end
-
-  if node.expandable then
-    if expanded[node.id] then
-      expanded[node.id] = nil
-      M.render()
-    else
-      expanded[node.id] = true
-      if cache[node.id] then
-        M.render()
-      else
-        fetch_node(node)
-      end
-    end
-    return
-  end
-
-  local svc = services.get(node.service)
-  if svc and svc.open then
-    svc.open(node, M)
-  end
-end
-
-function M.actions.collapse_or_parent()
-  local node = M.current_node()
+local function collapse_or_parent(picker)
+  local item = picker:current()
+  local node = item and item.node
   if not node then
     return
   end
   if node.expandable and expanded[node.id] then
     expanded[node.id] = nil
-    M.render()
-  elseif node.parent_line and M.is_open() then
-    vim.api.nvim_win_set_cursor(win, { node.parent_line, 0 })
+    refresh_picker_view(picker, node.id)
+  else
+    jump_to_parent(picker)
   end
 end
 
-function M.actions.refresh()
-  local node = M.current_node()
-  if not node then
-    return M.actions.refresh_all()
-  end
-  local target = node
-  if not target.expandable and target.parent_line and line_nodes[target.parent_line] then
-    target = line_nodes[target.parent_line]
-  end
-  if target.expandable then
-    cache[target.id] = nil
-    expanded[target.id] = true
-    fetch_node(target)
+local function dispatch_service(method)
+  return function(picker)
+    local item = picker:current()
+    local node = item and item.node
+    local svc = node and services.get(node.service)
+    if svc and svc[method] then
+      svc[method](node, M, picker)
+    end
   end
 end
 
-function M.actions.refresh_all()
+M.actions = {}
+
+function M.actions.refresh_all(picker)
   M.clear_all_cache()
-  M.render()
+  local p = picker or active_picker or main_picker
+  if picker_alive(p) then
+    apply_picker_chrome(p)
+  end
+  refresh_picker_view(p)
   for _, svc in ipairs(services.all()) do
     local root = svc.root_node()
     if expanded[root.id] then
-      fetch_node(root)
+      fetch_node(root, p)
     end
   end
 end
 
-local function dispatch(method)
-  return function()
-    local node = M.current_node()
-    local svc = node and services.get(node.service)
-    if svc and svc[method] then
-      svc[method](node, M)
-    end
-  end
-end
-
-M.actions.preview = dispatch('preview')
-M.actions.edit = dispatch('edit')
-M.actions.inspect = dispatch('inspect')
-M.actions.create = dispatch('create')
-M.actions.create_file = dispatch('create_file')
-M.actions.upload = dispatch('upload')
-M.actions.download = dispatch('download')
-M.actions.delete = dispatch('delete')
-M.actions.move = dispatch('move')
-M.actions.copy = dispatch('copy')
-
-function M.actions.filter()
-  vim.ui.input({ prompt = 'Filter explorer (empty clears): ', default = filter_query }, function(input)
-    if input == nil then
-      return
-    end
-    filter_query = vim.trim(input):lower()
-    M.render()
-  end)
-end
-
-function M.actions.clear_filter()
-  if filter_query ~= '' then
-    filter_query = ''
-    M.render()
-  end
-end
-
-function M.actions.yank_uri()
-  local node = M.current_node()
-  local svc = node and services.get(node.service)
-  if svc and svc.yank_uri then
-    svc.yank_uri(node)
-  end
-end
-
-function M.actions.yank_arn()
-  local node = M.current_node()
-  local svc = node and services.get(node.service)
-  if svc and svc.yank_arn then
-    svc.yank_arn(node)
-  end
-end
-
-function M.actions.switch_profile()
+function M.actions.switch_profile(picker)
   local profiles = cli.list_profiles()
   if #profiles == 0 then
     vim.notify('No AWS profiles or presets found', vim.log.levels.WARN, { title = 'AWS Explorer' })
@@ -494,145 +682,519 @@ function M.actions.switch_profile()
       return
     end
     state.set_profile(choice)
-    M.actions.refresh_all()
+    M.actions.refresh_all(picker)
     vim.notify('Switched AWS profile to ' .. choice, vim.log.levels.INFO, { title = 'AWS Explorer' })
   end)
 end
 
-function M.actions.switch_region()
+function M.actions.switch_region(picker)
   vim.ui.select(COMMON_REGIONS, { prompt = 'Select AWS Region' }, function(choice)
     if not choice then
       return
     end
     if choice == 'Custom...' then
-      vim.ui.input({ prompt = 'AWS Region: ', default = state.context().region or 'us-east-1' }, function(input)
-        if input and vim.trim(input) ~= '' then
-          state.set_region(vim.trim(input))
-          M.actions.refresh_all()
-        end
-      end)
+      inline_input.open({
+        prompt = 'AWS Region',
+        default = state.context().region or 'us-east-1',
+        win = M.list_win(picker),
+        on_confirm = function(val)
+          state.set_region(val)
+          M.actions.refresh_all(picker)
+        end,
+      })
       return
     end
     state.set_region(choice)
-    M.actions.refresh_all()
+    M.actions.refresh_all(picker)
   end)
 end
 
 function M.actions.help()
   popup.show('AWS Explorer Keymaps', {
-    ' <CR> / o / l   Expand/collapse node, or preview S3 object',
-    ' h              Collapse node, or jump to parent',
-    ' p              Read-only preview of S3 object',
-    ' e              Open S3 object in editable s3:// buffer',
-    ' K              Show bucket/object metadata popup',
-    ' a              Create bucket (on S3) or folder/prefix',
-    ' A              Create new file and open in buffer',
-    ' u              Upload local file or directory',
-    ' x              Download object, prefix, or bucket',
-    ' d              Delete object, prefix, or bucket',
-    ' m / c          Move/rename or copy S3 object',
-    ' y / Y          Yank s3:// URI / Yank ARN',
-    ' / / <Esc>      Filter tree / Clear filter',
-    ' r / R          Refresh current node / Refresh all',
-    ' P / G          Switch AWS profile / Switch region',
-    ' ?              Show this help',
-    ' q              Close explorer',
+    ' l / <M-l> / <CR> / o   Expand/collapse node, or preview S3 object',
+    ' h / <M-h>              Collapse node, or jump to parent',
+    ' p                      Read-only preview of S3 object',
+    ' e                      Open S3 object in editable s3:// buffer',
+    ' n                      Rename S3 object/folder inline in tree',
+    ' K                      Show bucket/object metadata popup',
+    ' a                      Create bucket (on S3) or folder inline',
+    ' A                      Create new file inline & open in buffer',
+    ' u                      Upload local file/folder (Snacks.explorer)',
+    ' d                      Download to local folder (Snacks.explorer)',
+    ' D                      Delete object, prefix, or bucket',
+    ' m / c                  Move or Copy (docked S3 pick-mode)',
+    ' y / Y                  Yank s3:// URI / Yank ARN',
+    ' / / i                  Fuzzy search loaded tree',
+    ' r / R                  Refresh current node / Refresh all',
+    ' P / G                  Switch AWS profile / Switch region',
+    ' ? / q                  Show help / Close explorer',
   })
 end
 
-local function bind_keymaps(b)
-  local function map(lhs, fn, desc)
-    for _, key in ipairs(type(lhs) == 'table' and lhs or { lhs }) do
-      vim.keymap.set('n', key, fn, { buffer = b, silent = true, nowait = true, desc = desc })
-    end
-  end
-
-  map({ '<CR>', 'o', 'l' }, M.actions.toggle, 'Expand / Open')
-  map('h', M.actions.collapse_or_parent, 'Collapse / Parent')
-  map('p', M.actions.preview, 'Preview S3 Object')
-  map('e', M.actions.edit, 'Edit S3 Object')
-  map('K', M.actions.inspect, 'Inspect Metadata')
-  map('a', M.actions.create, 'Create Bucket / Folder')
-  map('A', M.actions.create_file, 'Create New File')
-  map('u', M.actions.upload, 'Upload File / Directory')
-  map('x', M.actions.download, 'Download Object / Prefix')
-  map('d', M.actions.delete, 'Delete Resource')
-  map('m', M.actions.move, 'Move / Rename')
-  map('c', M.actions.copy, 'Copy Object')
-  map('y', M.actions.yank_uri, 'Yank S3 URI')
-  map('Y', M.actions.yank_arn, 'Yank ARN')
-  map('/', M.actions.filter, 'Filter Explorer')
-  map('<Esc>', M.actions.clear_filter, 'Clear Filter')
-  map('r', M.actions.refresh, 'Refresh Node')
-  map('R', M.actions.refresh_all, 'Refresh All')
-  map('P', M.actions.switch_profile, 'Switch AWS Profile')
-  map('G', M.actions.switch_region, 'Switch AWS Region')
-  map('?', M.actions.help, 'Help')
-  map('q', M.close, 'Close AWS Explorer')
-end
-
 function M.open()
+  local Snacks = require_snacks()
+  if not Snacks then
+    return nil
+  end
   setup_highlights()
   services.load_defaults()
 
-  if M.is_open() then
-    vim.api.nvim_set_current_win(win)
-    M.render()
-    return win
+  if picker_alive(main_picker) then
+    main_picker:focus('list')
+    return main_picker
   end
 
-  if not (buf and vim.api.nvim_buf_is_valid(buf)) then
-    buf = vim.api.nvim_create_buf(false, true)
-    vim.bo[buf].buftype = 'nofile'
-    vim.bo[buf].bufhidden = 'hide'
-    vim.bo[buf].swapfile = false
-    vim.bo[buf].buflisted = false
-    vim.bo[buf].filetype = 'aws-explorer'
-    pcall(vim.api.nvim_buf_set_name, buf, 'aws-explorer://drawer')
-    bind_keymaps(buf)
-  end
-
-  local drawer_cfg = config.get().ui.drawer
-  local side = drawer_cfg.position == 'left' and 'topleft' or 'botright'
-  local width = drawer_cfg.width or 38
-  vim.cmd(('%s vertical %dsplit'):format(side, width))
-  win = vim.api.nvim_get_current_win()
-  vim.api.nvim_win_set_buf(win, buf)
-
-  vim.wo[win].number = false
-  vim.wo[win].relativenumber = false
-  vim.wo[win].signcolumn = 'no'
-  vim.wo[win].foldcolumn = '0'
-  vim.wo[win].wrap = false
-  vim.wo[win].cursorline = true
-  vim.wo[win].winfixwidth = true
-  if vim.fn.exists('&winfixbuf') == 1 then
-    vim.wo[win].winfixbuf = true
-  end
-
-  -- Auto-expand S3 on first open for immediate feedback
   local s3 = services.get('s3')
+  local need_initial_fetch = false
   if s3 then
     local root = s3.root_node()
     if not expanded[root.id] and not cache[root.id] then
       expanded[root.id] = true
-      fetch_node(root)
-    else
-      M.render()
+      need_initial_fetch = true
     end
-  else
-    M.render()
   end
 
-  pcall(vim.api.nvim_win_set_cursor, win, { 4, 0 })
-  return win
+  local function toggle_or_open(picker, from_cr)
+    if pick_session then
+      if from_cr then
+        return
+      end
+      local item = picker:current()
+      local node = item and item.node
+      if not node or node.kind == 'loading' or node.kind == 'error' or node.kind == 'empty' then
+        return
+      end
+      if node.kind == 'load_more' then
+        local svc = services.get(node.service)
+        if svc and svc.load_more then
+          svc.load_more(node, M)
+        end
+        return
+      end
+      if node.kind == 'service' then
+        if expanded[node.id] then
+          expanded[node.id] = nil
+          refresh_picker_view(picker, node.id)
+        else
+          expanded[node.id] = true
+          if cache[node.id] then
+            refresh_picker_view(picker, node.id)
+          else
+            fetch_node(node, picker)
+          end
+        end
+        return
+      end
+      if node.expandable and not expanded[node.id] then
+        expanded[node.id] = true
+        if cache[node.id] then
+          refresh_picker_view(picker, node.id)
+        else
+          fetch_node(node, picker)
+        end
+        return
+      end
+      pick_session.on_select(node, M.list_win(picker), function()
+        exit_pick_mode(picker)
+      end)
+      return
+    end
+
+    local item = picker:current()
+    local node = item and item.node
+    if not node then
+      return
+    end
+    if node.kind == 'load_more' then
+      local svc = services.get(node.service)
+      if svc and svc.load_more then
+        svc.load_more(node, M)
+      end
+      return
+    end
+    if node.expandable then
+      if expanded[node.id] then
+        expanded[node.id] = nil
+        refresh_picker_view(picker, node.id)
+      else
+        expanded[node.id] = true
+        if cache[node.id] then
+          refresh_picker_view(picker, node.id)
+        else
+          fetch_node(node, picker)
+        end
+      end
+      return
+    end
+    local svc = services.get(node.service)
+    if svc and svc.open then
+      svc.open(node, M, picker)
+    end
+  end
+
+  local function refresh_node(picker)
+    local item = picker:current()
+    local node = item and item.node
+    if not node then
+      return M.actions.refresh_all(picker)
+    end
+    local target = node
+    if not target.expandable and item.parent_id then
+      target = find_node_by_id(item.parent_id) or target
+    end
+    if target and target.expandable then
+      cache[target.id] = nil
+      expanded[target.id] = true
+      fetch_node(target, picker)
+    end
+  end
+
+  main_picker = Snacks.picker.pick({
+    source = 'aws_explorer',
+    title = build_title(),
+    finder = function()
+      if search_mode and search_index then
+        return search_index
+      end
+      return M.build_items()
+    end,
+    format = format_tree_item,
+    layout = sidebar_layout(),
+    focus = 'list',
+    auto_close = false,
+    jump = { close = false },
+    sort = { fields = { 'sort', 'idx' } },
+    matcher = { sort_empty = false, fuzzy = true, keep_parents = true },
+    on_show = function(picker)
+      active_picker = picker
+      tag_panel_buffers(picker)
+      apply_picker_chrome(picker)
+      vim.schedule(function()
+        apply_picker_chrome(picker)
+      end)
+      if need_initial_fetch and s3 then
+        need_initial_fetch = false
+        fetch_node(s3.root_node(), picker)
+      end
+    end,
+    on_close = function(picker)
+      if main_picker == picker then
+        main_picker = nil
+        pick_session = nil
+      end
+      if active_picker == picker then
+        active_picker = nil
+      end
+    end,
+    actions = {
+      aws_search = function(picker)
+        open_search(picker)
+      end,
+      aws_close_search = function(picker)
+        close_search(picker)
+      end,
+      aws_toggle = function(picker)
+        toggle_or_open(picker, false)
+      end,
+      aws_cr = function(picker)
+        toggle_or_open(picker, true)
+      end,
+      aws_close_or_cancel = function(picker)
+        if pick_session then
+          exit_pick_mode(picker)
+          return
+        end
+        picker:close()
+      end,
+      aws_collapse = collapse_or_parent,
+      aws_preview = dispatch_service('preview'),
+      aws_edit = dispatch_service('edit'),
+      aws_rename = dispatch_service('rename'),
+      aws_inspect = dispatch_service('inspect'),
+      aws_create = function(picker)
+        if pick_session and pick_session.on_create then
+          local item = picker:current()
+          if item and item.node then
+            pick_session.on_create(item.node, picker)
+          end
+          return
+        end
+        dispatch_service('create')(picker)
+      end,
+      aws_create_file = dispatch_service('create_file'),
+      aws_upload = dispatch_service('upload'),
+      aws_download = dispatch_service('download'),
+      aws_delete = dispatch_service('delete'),
+      aws_move = dispatch_service('move'),
+      aws_copy = dispatch_service('copy'),
+      aws_yank_uri = dispatch_service('yank_uri'),
+      aws_yank_arn = dispatch_service('yank_arn'),
+      aws_refresh = refresh_node,
+      aws_refresh_all = function(picker)
+        M.actions.refresh_all(picker)
+      end,
+      aws_profile = function(picker)
+        M.actions.switch_profile(picker)
+      end,
+      aws_region = function(picker)
+        M.actions.switch_region(picker)
+      end,
+      aws_help = function()
+        M.actions.help()
+      end,
+    },
+    win = {
+      input = {
+        keys = {
+          ['<Esc>'] = { 'aws_close_search', mode = { 'i', 'n' } },
+          ['<M-j>'] = { 'list_down', mode = { 'i', 'n' } },
+          ['<M-k>'] = { 'list_up', mode = { 'i', 'n' } },
+          ['<M-l>'] = { 'aws_toggle', mode = { 'i', 'n' } },
+          ['<M-h>'] = { 'aws_collapse', mode = { 'i', 'n' } },
+          ['<CR>'] = { 'aws_cr', mode = { 'i', 'n' } },
+        },
+      },
+      list = {
+        wo = {
+          winbar = build_winbar(),
+        },
+        keys = {
+          ['/'] = 'aws_search',
+          ['i'] = 'aws_search',
+          ['<CR>'] = 'aws_cr',
+          ['o'] = 'aws_toggle',
+          ['l'] = 'aws_toggle',
+          ['<M-l>'] = 'aws_toggle',
+          ['h'] = 'aws_collapse',
+          ['<M-h>'] = 'aws_collapse',
+          ['<M-j>'] = 'list_down',
+          ['<M-k>'] = 'list_up',
+          ['p'] = 'aws_preview',
+          ['e'] = 'aws_edit',
+          ['n'] = 'aws_rename',
+          ['K'] = 'aws_inspect',
+          ['a'] = 'aws_create',
+          ['A'] = 'aws_create_file',
+          ['u'] = 'aws_upload',
+          ['d'] = 'aws_download',
+          ['D'] = 'aws_delete',
+          ['m'] = 'aws_move',
+          ['c'] = 'aws_copy',
+          ['y'] = 'aws_yank_uri',
+          ['Y'] = 'aws_yank_arn',
+          ['r'] = 'aws_refresh',
+          ['R'] = 'aws_refresh_all',
+          ['P'] = 'aws_profile',
+          ['G'] = 'aws_region',
+          ['?'] = 'aws_help',
+          ['q'] = 'aws_close_or_cancel',
+          ['<Esc>'] = 'aws_close_or_cancel',
+        },
+      },
+    },
+  })
+
+  return main_picker
+end
+
+--- Enter in-place S3 pick mode inside the existing right sidebar (zero flicker).
+--- Rules: <CR> is disabled; l / <M-l> expands closed folders/buckets, or selects
+--- already-open folders/buckets or files; q / <Esc> cancels pick mode.
+---@param opts { title: string, focus_id?: string, expand_ids?: string[], on_select: fun(node: table, list_win: integer, done: fun()), on_create?: fun(node: table, picker: table) }
+function M.pick_s3_destination(opts)
+  if not M.is_open() then
+    M.open()
+  end
+  if not picker_alive(main_picker) then
+    return
+  end
+
+  for _, id in ipairs(opts.expand_ids or {}) do
+    expanded[id] = true
+  end
+
+  pick_session = {
+    title = opts.title,
+    on_select = opts.on_select,
+    on_create = opts.on_create,
+  }
+  apply_picker_chrome(main_picker)
+  refresh_picker_view(main_picker, opts.focus_id)
+end
+
+--- Open a docked right-sidebar Snacks.picker.explorer for local Upload/Download.
+--- Rules: <CR> is disabled; l / <M-l> expands closed folders, or selects already-open
+--- folders (whole folder upload / download dir) or files.
+---@param opts { title: string, cwd?: string, allow_mkdir?: boolean, on_select: fun(selection: { path: string, is_dir: boolean }, list_win: integer, done: fun()) }
+function M.pick_local(opts)
+  local Snacks = require_snacks()
+  if not Snacks then
+    return
+  end
+  local Tree = require('snacks.explorer.tree')
+  local Actions = require('snacks.explorer.actions')
+
+  local reopen_main = M.is_open()
+  if reopen_main then
+    M.close()
+  end
+
+  local local_p = nil
+  local restored = false
+  local function restore_main()
+    if restored then
+      return
+    end
+    restored = true
+    if picker_alive(local_p) then
+      local_p:close()
+    end
+    if reopen_main then
+      vim.schedule(function()
+        M.open()
+      end)
+    end
+  end
+
+  local function expand_or_select(picker)
+    local item = picker:current()
+    if not item or not item.file then
+      return
+    end
+    local node = Tree:node(item.file)
+    local is_dir = item.dir == true or (node and node.dir == true)
+    if is_dir then
+      local is_open = item.open == true or (node and node.open == true) or item.file == picker:cwd()
+      if not is_open then
+        Tree:toggle(picker:cwd(), item.file)
+        Actions.update(picker, { target = item.file, refresh = true })
+        return
+      end
+      opts.on_select({ path = item.file, is_dir = true }, M.list_win(picker), restore_main)
+      return
+    end
+    opts.on_select({ path = item.file, is_dir = false }, M.list_win(picker), restore_main)
+  end
+
+  local function mkdir_here(picker)
+    if not opts.allow_mkdir then
+      return
+    end
+    local item = picker:current()
+    local base_dir = picker:cwd()
+    if item and item.file then
+      base_dir = item.dir and item.file or vim.fn.fnamemodify(item.file, ':h')
+    end
+    inline_input.open({
+      prompt = 'New local folder',
+      win = M.list_win(picker),
+      row_offset = 1,
+      exists = function(val)
+        return vim.uv.fs_stat(base_dir .. '/' .. val) ~= nil
+      end,
+      on_confirm = function(name)
+        local clean = name:gsub('^/+', ''):gsub('/+$', '')
+        if clean == '' then
+          return
+        end
+        local created = base_dir .. '/' .. clean
+        vim.fn.mkdir(created, 'p')
+        Tree:open(created)
+        Actions.update(picker, { target = created, refresh = true })
+      end,
+    })
+  end
+
+  -- Schedule open after main_picker finishes closing so WinResized never sees a half-closed picker
+  vim.schedule(function()
+    local_p = Snacks.picker.explorer({
+      title = opts.title,
+      cwd = opts.cwd or vim.fn.getcwd(),
+      hidden = true,
+      ignored = true,
+      follow_file = false,
+      watch = false,
+      git_status = false,
+      diagnostics = false,
+      -- Keep root cwd visible at line 1 (overrides any user explorer transform that hides cwd)
+      transform = function(item)
+        return item
+      end,
+      layout = sidebar_layout(),
+      focus = 'list',
+      auto_close = false,
+      jump = { close = false },
+      confirm = 'local_l',
+      on_show = function(picker)
+        active_picker = picker
+        tag_panel_buffers(picker)
+        set_list_winbar(picker, opts.title)
+        vim.schedule(function()
+          set_list_winbar(picker, opts.title)
+        end)
+      end,
+      on_close = function(picker)
+        if active_picker == picker then
+          active_picker = nil
+        end
+        if not restored and reopen_main then
+          restored = true
+          vim.schedule(function()
+            M.open()
+          end)
+        end
+      end,
+      actions = {
+        local_noop = function() end,
+        local_l = expand_or_select,
+        local_mkdir = mkdir_here,
+        local_search = function(picker)
+          open_search(picker, opts.title)
+        end,
+        local_close_search = function(picker)
+          close_search(picker, opts.title)
+        end,
+      },
+      win = {
+        input = {
+          keys = {
+            ['<Esc>'] = { 'local_close_search', mode = { 'i', 'n' } },
+            ['<CR>'] = { 'local_noop', mode = { 'i', 'n' } },
+            ['<M-j>'] = { 'list_down', mode = { 'i', 'n' } },
+            ['<M-k>'] = { 'list_up', mode = { 'i', 'n' } },
+            ['<M-l>'] = { 'local_l', mode = { 'i', 'n' } },
+            ['<M-h>'] = { 'explorer_close', mode = { 'i', 'n' } },
+          },
+        },
+        list = {
+          wo = {
+            winbar = build_winbar(opts.title),
+          },
+          keys = {
+            ['/'] = 'local_search',
+            ['i'] = 'local_search',
+            ['<CR>'] = 'local_noop',
+            ['l'] = 'local_l',
+            ['<M-l>'] = 'local_l',
+            ['h'] = 'explorer_close',
+            ['<M-h>'] = 'explorer_close',
+            ['<M-j>'] = 'list_down',
+            ['<M-k>'] = 'list_up',
+            ['a'] = 'local_mkdir',
+            ['q'] = 'close',
+            ['<Esc>'] = 'close',
+          },
+        },
+      },
+    })
+  end)
 end
 
 function M.close()
-  if win and vim.api.nvim_win_is_valid(win) then
-    pcall(vim.api.nvim_win_close, win, true)
+  if picker_alive(main_picker) then
+    main_picker:close()
   end
-  win = nil
+  main_picker = nil
 end
 
 function M.toggle()
@@ -645,16 +1207,20 @@ end
 
 function M.reset()
   M.close()
-  if buf and vim.api.nvim_buf_is_valid(buf) then
-    pcall(vim.api.nvim_buf_delete, buf, { force = true })
+  if picker_alive(active_picker) then
+    active_picker:close()
   end
-  buf = nil
+  active_picker = nil
+  pick_session = nil
   expanded = {}
   cache = {}
   loading = {}
   errors = {}
-  line_nodes = {}
-  filter_query = ''
+  search_index = nil
+  search_scope = nil
+  search_truncated = false
+  search_loading = false
+  search_mode = false
 end
 
 return M

@@ -53,6 +53,20 @@ T['ancestor_node_ids includes bucket and every intermediate prefix'] = function(
   )
 end
 
+T['search_scope narrows search to S3 root (broad), bucket, prefix, or object parent'] = function()
+  local root_s = s3.search_scope({ kind = 'service' })
+  assert(root_s.kind == 'service' and root_s.broad == true)
+
+  local bkt_s = s3.search_scope({ kind = 'bucket', bucket = 'app-assets' })
+  assert(bkt_s.kind == 'bucket' and bkt_s.bucket == 'app-assets' and bkt_s.broad == false)
+
+  local pfx_s = s3.search_scope({ kind = 'prefix', bucket = 'app-assets', prefix = 'config/', name = 'config' })
+  assert(pfx_s.kind == 'prefix' and pfx_s.prefix == 'config/' and pfx_s.broad == false)
+
+  local obj_s = s3.search_scope({ kind = 'object', bucket = 'app-assets', key = 'config/app.json' })
+  assert(obj_s.kind == 'prefix' and obj_s.prefix == 'config/' and obj_s.broad == false)
+end
+
 T['full S3 CRUD lifecycle against local Floci'] = function()
   setup_floci()
 

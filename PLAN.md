@@ -1,11 +1,12 @@
 # `aws-explorer.nvim` — Implementation Plan
 
-An interactive AWS Explorer for Neovim inspired by **AWS Toolkit for VS Code**, **`sqmeow.nvim`** (right-side drawer UX & navigation), and **`s3edit.nvim`** (seamless remote buffer editing).
+An interactive AWS Explorer for Neovim inspired by **AWS Toolkit for VS Code**, **`Snacks.explorer`** (docked right-side fuzzy-searchable tree), and **`s3edit.nvim`** (live `s3://` buffer editing).
 
 - **Repository**: `george-tk/aws-explorer.nvim`
 - **Branching Strategy**:
   - `main` — stable releases only.
-  - `dev` — all active development happens exclusively on `dev` until Phase 0–3 are complete, tested, and polished.
+  - `dev` — all active development happens exclusively on `dev` until Phase 0–4 are complete, tested, and polished.
+- **UI Engine**: **`snacks.nvim`** (`Snacks.picker` right-docked sidebar for AWS services + `Snacks.picker.explorer` for local Upload/Download + anchored inline tree input with live overwrite warnings).
 - **Backend**: Pure Lua + **AWS CLI v2** (`vim.system` async execution, `--output json`, native support for `~/.aws/config`, SSO profiles, and `--endpoint-url`).
 - **Local Test Emulator**: **Floci** (`floci/floci:latest` via Docker on `http://localhost:4566`).
 
@@ -13,23 +14,29 @@ An interactive AWS Explorer for Neovim inspired by **AWS Toolkit for VS Code**, 
 
 ## 1. Design Goals & UX Principles
 
-1. **Right-Side Explorer Drawer (like `sqmeow.nvim`)**:
-   - Docked on the right (`botright vertical <width>split`, configurable `left` | `right`).
-   - Window buffer locking (`winfixbuf = true`) so accidental `:edit` or jumps never hijack the explorer window.
-   - Nerd Font icons for AWS header, active profile/region, services, S3 buckets, folders/prefixes, and file types (with optional `nvim-web-devicons` / `mini.icons` integration).
-   - Familiar tree keymaps: `<CR>` / `o` / `l` expand or open, `h` collapse or jump to parent, `r` refresh node, `?` floating keymap help, `q` close.
-2. **Non-Blocking Async Everywhere**:
-   - Every AWS CLI call runs asynchronously via `vim.system` with an inline loading indicator (`󰔟 loading...`) on the expanding node.
-   - Never freeze the Neovim UI on slow networks or large buckets.
-3. **Service-Pluggable Tree Architecture**:
-   - S3 is the flagship Phase 1–3 service, but the drawer renders generic tree nodes backed by a service registry (`lua/aws-explorer/services/`), making CloudWatch, Secrets Manager, DynamoDB, SQS, and Lambda drop-in additions later.
-4. **Safe by Default**:
-   - Destructive operations (delete bucket, recursive prefix delete, overwrite on save) always prompt for confirmation.
-   - Read-only mode flag per profile/preset for production accounts.
+1. **Snacks-Native Right Sidebar (`source = 'aws_explorer'`)**:
+   - Built directly on `Snacks.picker` (`layout = { preset = 'sidebar', preview = false, layout = { position = 'right', width = 38 } }`), giving instant fuzzy search (`/`, `i`), icons, right-aligned virtual-text sizes, and first-class `RightPanel` integration (`Snacks.picker.get({ source = 'aws_explorer' })`).
+   - Home-row Alt navigation (`<M-h/j/k/l>`) works in both Insert (search) and Normal (list) modes.
+2. **One-Hand `h` / `l` Expand-Then-Select Model**:
+   - In transfer pickers (Move `m`, Copy `c`, Upload `u`, Download `x`), `<CR>` is disabled (`<Nop>`) and **`l` / `<M-l>`** is the single progressive key:
+     - On a **collapsed bucket/folder** -> expands it (cursor stays on the row).
+     - On an **already-expanded bucket/folder** -> **selects** that folder (double-tap `ll` = open & select; `lj` = open & browse children).
+     - On a **file** -> **selects** it (Upload: uploads that file; Move/Copy: picks that folder + file name with overwrite warning; Download: uses its parent folder).
+   - `h` / `<M-h>` collapses an expanded node, or jumps to its parent.
+   - Local Upload/Download reuses `Snacks.picker.explorer` docked in the right sidebar—zero custom filesystem browser code.
+3. **Inline Tree Input with Live Overwrite Warnings**:
+   - Naming/renaming (`a`, `A`, `n`, and the final name step of `m`, `c`, `u`, `x`) opens a 1-line floating box **anchored directly on the tree row** in the right sidebar, prefilled with the default name.
+   - As you type (`TextChangedI`), it checks sibling names in that folder/directory—if the name collides, the border flips to `DiagnosticWarn` with an `OVERWRITES existing!` footer immediately.
+4. **Service-Pluggable Tree Architecture (Scales to All AWS Services)**:
+   - Services under `lua/aws-explorer/services/` implement `{ id, name, root_node, fetch_children, actions }` and keep raw CLI calls in `M.ops.*` (decoupled from UI for clean Floci testing).
+   - Adding CloudWatch Logs, Secrets Manager, SSM Parameter Store, DynamoDB, SQS, Lambda, or EC2 requires zero new UI code—they automatically inherit fuzzy search, icons, inline input, and `RightPanel` docking.
+5. **Safe by Default**:
+   - `<CR>` / `o` / `l` in browse mode opens a **read-only preview**; explicit `e` is required to enter live `s3://` edit mode.
+   - Destructive actions (`d`) require confirmation; `read_only = true` blocks all writes per profile/preset.
 
 ---
 
-## 2. Target Project Structure
+## 2. Project Structure
 
 ```text
 aws-explorer.nvim/
@@ -41,31 +48,31 @@ aws-explorer.nvim/
 ├── lua/
 │   └── aws-explorer/
 │       ├── init.lua                # Public API: setup(), open(), close(), toggle()
-│       ├── config.lua              # Defaults (drawer position/width, icons, endpoints, keymaps)
-│       ├── state.lua               # Active profile, region, endpoint_url, expanded nodes, cache
-│       ├── cli.lua                 # Async vim.system AWS CLI v2 runner + error/SSO detection
-│       ├── health.lua              # :checkhealth aws-explorer (aws cli, version, profiles, floci)
+│       ├── config.lua              # Defaults (drawer position/width, profiles/presets, s3 opts)
+│       ├── state.lua               # Active profile, region, endpoint_url, read_only
+│       ├── cli.lua                 # Async vim.system AWS CLI v2 runner + resolve_bin + error/SSO detection
+│       ├── health.lua              # :checkhealth aws-explorer (nvim, snacks, aws cli, profiles, floci)
 │       ├── ui/
-│       │   ├── drawer.lua          # Right-side tree buffer, rendering, highlights, keymaps
+│       │   ├── drawer.lua          # Snacks.picker sidebar (main AWS explorer + docked S3/local pickers)
+│       │   ├── inline_input.lua    # Anchored 1-line tree input with live overwrite collision warning
 │       │   ├── popup.lua           # Floating metadata inspector (K) & help modal (?)
-│       │   └── icons.lua           # Nerd Font + devicons/mini.icons resolver
+│       │   └── icons.lua           # Nerd Font + nvim-web-devicons resolver + byte formatter
 │       └── services/
 │           ├── init.lua            # Service registry (S3 first; extensible for future services)
-│           └── s3.lua              # S3 tree nodes, pagination, preview, buffer edit, CRUD
+│           └── s3.lua              # S3 tree provider, preview, live s3:// edit, M.ops.* CRUD
 └── tests/
-    ├── minimal_init.lua            # Headless mini.test bootstrap
-    ├── test_cli.lua                # Unit tests for CLI arg building & JSON/error parsing
-    ├── test_drawer.lua             # Unit tests for tree expand/collapse/render
-    └── test_s3_floci.lua           # Integration tests against local Floci container
+    ├── minimal_init.lua            # Headless test bootstrap
+    ├── run.lua                     # Zero-dependency headless test runner
+    ├── test_cli.lua                # CLI arg building, error classification, profile state
+    ├── test_inline_input.lua       # Inline input collision detection & submit/cancel
+    ├── test_drawer.lua             # Tree building, expand/collapse, pick-mode behavior
+    └── test_s3_floci.lua           # Full live CRUD integration tests against Floci
 ```
 
 ---
 
 ## 3. Local Testing Environment (Floci)
 
-All S3 features will be developed and verified against **Floci** before touching real AWS accounts.
-
-### `docker-compose.yml`
 ```yaml
 services:
   floci:
@@ -77,10 +84,9 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
 ```
 
-### Local Profile / Endpoint Preset
-The plugin will support named endpoint presets in `setup()` (and respect `AWS_ENDPOINT_URL`):
 ```lua
 require('aws-explorer').setup({
+  profile = 'floci',
   profiles = {
     floci = {
       endpoint_url = 'http://localhost:4566',
@@ -94,99 +100,77 @@ require('aws-explorer').setup({
 })
 ```
 
-### Prerequisite Check
-- Install **AWS CLI v2** locally (verified via `:checkhealth aws-explorer`).
-- `scripts/seed-floci.sh` will populate realistic fixtures: multiple buckets, nested folder hierarchies (`logs/2026/12/`), JSON/YAML/CSV/Markdown/plain-text files, and an empty bucket for deletion testing.
-
 ---
 
 ## 4. Phased Implementation Roadmap
 
 ### Phase 0: Project Scaffolding, Floci Harness & Core CLI Runner
 - [x] Add `docker-compose.yml` for Floci and `scripts/seed-floci.sh`.
-- [x] Implement `config.lua` and `state.lua` (profile, region, `endpoint_url`, read-only flag, node cache).
-- [x] Implement `cli.lua`:
-  - Async `cli.run(args, opts, cb)` via `vim.system`.
-  - Injects `--profile`, `--region`, `--endpoint-url`, `--output json`, and preset env vars.
-  - Parses JSON stdout cleanly; detects expired SSO/credential errors and surfaces actionable messages.
+- [x] Implement `config.lua`, `state.lua`, and `cli.lua` (async `vim.system`, `resolve_bin()` fallback, JSON parsing, SSO/error classification).
 - [x] Implement `health.lua` (`:checkhealth aws-explorer`).
-- [x] Add headless test harness + `tests/test_cli.lua`.
+- [x] Add headless test runner (`tests/run.lua`) + `tests/test_cli.lua`.
 
-### Phase 1: Right-Side Explorer Drawer & Context Switcher
-- [x] Implement `ui/drawer.lua`:
-  - Docked right panel (`botright vertical 38split`), `buftype = 'nofile'`, `filetype = 'aws-explorer'`, `winfixbuf = true`.
-  - Header showing active `[profile | region]` (and `[LOCAL: floci]` badge when using a custom endpoint).
-  - Tree renderer with expand/collapse chevrons (`` / ``), Nerd Font icons, extmark highlights, and inline loading spinners.
-  - Core navigation keymaps: `<CR>` / `o` / `l` (toggle/open), `h` (collapse or jump to parent), `r` (refresh node), `R` (refresh all), `?` (help), `q` (close).
-- [x] Profile & Region switcher (`P` for profile from `~/.aws/config` + configured presets, `G` for region).
-- [x] User commands: `:AwsExplorer [open|close|toggle|profile|region]`.
-- [x] Unit tests in `tests/test_drawer.lua`.
+### Phase 1 & 2: Snacks-Native Right Sidebar, S3 Browse, Inspect & Live Edit
+- [x] `ui/icons.lua`, `ui/popup.lua`, `services/init.lua`.
+- [x] Rebuild `ui/drawer.lua` on `Snacks.picker` (`source = 'aws_explorer'`, right-docked sidebar, fuzzy search, `<M-h/j/k/l>`, profile `P` & region `G` switchers, `[LOCAL]`/`[RO]` header badges).
+- [x] S3 lazy bucket/prefix listing with pagination (`… Load more objects`) and right-aligned sizes.
+- [x] Metadata popup (`K`), yank URI/ARN (`y`/`Y`), read-only preview (`<CR>`/`o`/`l`/`p`), explicit live `s3://` edit (`e` + `:w` upload).
 
-### Phase 2: S3 Explorer — Browse, Inspect & Edit in Buffer
-- [x] List buckets (`aws s3api list-buckets`) under the `S3` service root node.
-- [x] Lazy-expand buckets and prefixes (`aws s3api list-objects-v2 --bucket <bkt> --prefix <pfx> --delimiter / --max-keys <page_size>`).
-  - Pagination support via a selectable `… Load more objects` node using `NextContinuationToken`.
-  - Display human-readable object sizes (`12.4 KB`) as virtual text on the right.
-- [x] Metadata popup (`K` on bucket or object):
-  - Shows size, `LastModified`, `ETag`, `ContentType`, `StorageClass`, ARN, and `s3://bucket/key`.
-- [x] Clipboard helpers: `y` yanks `s3://bucket/key`, `Y` yanks ARN (`arn:aws:s3:::bucket/key`).
-- [x] Read-only preview (`p`): opens object in an unlisted scratch buffer in the main editing window with auto-detected filetype (JSON, YAML, SQL, CSV, etc.).
-- [x] Live buffer editing (`<CR>` / `e` on text objects):
-  - Downloads object to a managed buffer named `s3://<bucket>/<key>`.
-  - Hooks `BufWriteCmd` so `:w` uploads changes back to S3 (`aws s3 cp - s3://...`), with confirmation prompt and status notification.
-  - Guard against opening huge or binary files without confirmation.
+### Phase 3: Full S3 CRUD with Docked Snacks Pickers & Inline Tree Input
+- [x] Programmatic S3 CRUD ops (`M.ops.*`) & live Floci integration test suite (`tests/test_s3_floci.lua`).
+- [x] `ui/inline_input.lua` anchored on the tree row with live sibling overwrite warnings (`TextChangedI`).
+- [x] In-place rename (`n`) directly in the tree.
+- [x] Docked S3 pick-mode in `drawer.lua` for Move (`m`) and Copy (`c`) with `l`/`<M-l>` expand-then-select + inline naming.
+- [x] Docked `Snacks.picker.explorer` for local Upload (`u` — files or whole open folders `--recursive`) and Download (`x`) with `l`/`<M-l>` expand-then-select + inline naming.
+- [x] Update `:checkhealth aws-explorer` to verify `snacks.nvim`.
 
-### Phase 3: S3 Explorer — Full CRUD Operations
-- [x] **Create bucket** (`a` on S3 root): prompts for bucket name (validates DNS-compliant naming) and runs `s3api create-bucket`.
-- [x] **Create folder / prefix** (`a` inside bucket or prefix): creates zero-byte trailing-`/` marker object (`s3api put-object`).
-- [x] **Create new empty file** (`A` inside bucket or prefix): creates object and opens it in an editable `s3://` buffer.
-- [x] **Upload file / directory** (`u` on bucket or prefix): prompts for local path (with file completion), runs `aws s3 cp` (or `--recursive` for dirs), refreshes target prefix.
-- [x] **Download object / prefix** (`x` on object/prefix/bucket): prompts for local destination directory (defaulting to `cwd` or configurable `download_dir`), runs `aws s3 cp` (recursive for prefixes/buckets).
-- [x] **Delete** (`d` on object, prefix, or bucket):
-  - Single object: confirm `y/N` -> `s3api delete-object`.
-  - Prefix (folder): confirm with recursive warning -> `aws s3 rm --recursive`.
-  - Bucket: require typing the bucket name to confirm -> `aws s3 rb` (with optional `--force` prompt if non-empty).
-- [x] **Rename / Move & Copy** (`m` move/rename, `c` copy): prompts for destination key/bucket, runs `aws s3 mv` / `aws s3 cp`, refreshes source & destination nodes.
-- [x] **Filter / Search** (`/`): quick filter on loaded nodes (`<Esc>` clears).
-- [x] End-to-end integration test suite (`tests/test_s3_floci.lua`) exercising every CRUD action against Floci.
-
-### Phase 4: Neovim Ecosystem Integration & Polish
-- [ ] Optional integration with `snacks.picker` / `telescope` for fuzzy-finding buckets and keys.
-- [ ] Statusline helper API (`require('aws-explorer.statusline').component()`) exposing active profile, region, and endpoint for `lualine`.
-- [ ] Integration guide for personal Neovim dotfiles (registering `aws-explorer` as a `RightPanel` alongside `sqmeow.nvim`, `Snacks Explorer`, and `OpenCode`).
-- [ ] Handle `aws sso login` flow cleanly when a profile's SSO session has expired.
+### Phase 4: Personal Neovim Config Integration & Polish
+- [x] Wire `aws_explorer` into `~/.config/nvim/lua/utils/layout.lua` (`RightPanel` mutual exclusivity alongside `Snacks Explorer`, `sqmeow`, `OpenCode`, etc.).
+- [ ] Statusline helper (`require('aws-explorer.statusline').component()`) for `lualine`.
+- [ ] Resolve & cache IAM role / account identity (`aws sts get-caller-identity`) per profile for multi-profile clarity (winbar/statusline/whoami popup).
+- [ ] Smooth `aws sso login` flow when a profile's SSO token expires.
 - [ ] Polish `README.md`, vimdoc (`doc/aws-explorer.txt`), and merge `dev` -> `main` for `v0.1.0`.
 
-### Phase 5: Future AWS Services (Post-`v0.1.0`)
-Because `drawer.lua` delegates to `services/`, each service below plugs into the same explorer tree:
-1. **CloudWatch Logs**: Browse log groups -> log streams -> inspect / filter / live-tail logs in a buffer.
-2. **Secrets Manager & SSM Parameter Store**: Browse secrets/parameters, masked preview with toggle reveal, edit & update value.
-3. **DynamoDB**: List tables, inspect key schema, scan/query items, edit JSON items.
-4. **SQS**: List queues, view approximate message counts, peek/send/purge messages.
-5. **Lambda**: List functions, inspect config/env vars, invoke with JSON payload buffer, jump to log group.
-6. **EC2 / ECS**: Inspect running instances/services, copy IPs, start SSM Session Manager terminal.
+### Phase 5: Future AWS Services (Pluggable Snacks Tree Providers)
+Each service plugs into `services/init.lua` and automatically inherits fuzzy search, right-docked Snacks sidebar, `<M-h/j/k/l>`, inline input, and `K` inspection:
+1. **CloudWatch Logs**: Log groups -> streams -> preview/tail in editor buffer.
+2. **Secrets Manager & SSM Parameter Store**: Hierarchical `/path/tree` browsing, masked preview with reveal toggle, `e` live edit (`:w` updates value).
+3. **DynamoDB**: Tables -> key schema inspection, scan/query preview, item JSON editor.
+4. **SQS**: Queues with message counts, peek/send/purge messages.
+5. **Lambda**: Functions -> config/env inspection, invoke with JSON payload buffer, upload ZIP via docked `Snacks.explorer`.
+6. **EC2 / ECS**: Running instances/services, copy IPs, launch SSM Session Manager terminal.
 
 ---
 
-## 5. S3 Drawer Keymap Reference (Planned Defaults)
+## 5. Keymap Reference
 
+### Main AWS Explorer (`source = 'aws_explorer'`)
 | Key | Context | Action |
 |---|---|---|
-| `<CR>` / `o` / `l` | Service / Bucket / Prefix | Expand or collapse node |
-| `<CR>` / `o` / `l` | Object | Read-only preview in editor window |
-| `e` | Object | Open object in editable `s3://` buffer (`:w` syncs) |
-| `h` | Any node | Collapse expanded node, or jump to parent |
-| `p` | Object | Read-only preview in editor window |
-| `K` | Bucket / Object | Floating metadata details popup |
-| `a` | S3 root / Bucket / Prefix | Create bucket (root) or folder/prefix |
-| `A` | Bucket / Prefix | Create new file and open in buffer |
-| `u` | Bucket / Prefix | Upload local file or directory |
-| `x` | Object / Prefix | Download to local filesystem |
-| `d` | Object / Prefix / Bucket | Delete (with confirmation) |
-| `m` | Object / Prefix | Move / rename |
-| `c` | Object | Copy to another key or bucket |
+| `l` / `<M-l>` / `<CR>` / `o` | Service / Bucket / Prefix | Expand or collapse node |
+| `l` / `<M-l>` / `<CR>` / `p` | Object | Read-only preview in editor window |
+| `h` / `<M-h>` | Any node | Collapse expanded node, or jump to parent |
+| `e` | Object | Open in editable `s3://` buffer (`:w` syncs) |
+| `n` | Object / Prefix | In-place rename right in the tree |
+| `K` | Bucket / Object | Floating metadata popup |
+| `a` | S3 root / Bucket / Prefix | Create bucket (root) or folder/prefix (inline input) |
+| `A` | Bucket / Prefix | Create new file (inline input) and open in `s3://` buffer |
+| `u` | Bucket / Prefix | Upload local file or open folder via docked `Snacks.explorer` |
+| `d` | Object / Prefix / Bucket | Download to local folder via docked `Snacks.explorer` |
+| `D` | Object / Prefix / Bucket | Delete (with confirmation) |
+| `m` / `c` | Object / Prefix | Move or Copy via docked S3 pick-mode sidebar |
 | `y` / `Y` | Bucket / Object | Yank `s3://` URI / Yank ARN |
+| `/` / `i` | Explorer | Fuzzy search loaded tree in Snacks input |
 | `r` / `R` | Any node | Refresh current node / Refresh all |
-| `P` / `G` | Drawer | Switch AWS profile / Switch region |
-| `?` | Drawer | Show keymap help popup |
-| `q` | Drawer | Close drawer |
+| `P` / `G` | Explorer | Switch AWS profile / Switch region |
+| `?` / `q` | Explorer | Help popup / Close explorer |
+
+### Docked Transfer Pickers (`m`, `c`, `u`, `x`)
+| Key | Action |
+|---|---|
+| `l` / `<M-l>` | Collapsed folder/bucket -> expand; Already-open folder/bucket or file -> **select** (opens inline name input) |
+| `h` / `<M-h>` | Collapse expanded folder, or jump to parent |
+| `a` | Create new folder (or bucket at S3 root) via inline input |
+| `/` / `i` | Fuzzy search |
+| `<CR>` | Disabled (`<Nop>`) |
+| `q` / `<Esc>` | Cancel and return to AWS Explorer |

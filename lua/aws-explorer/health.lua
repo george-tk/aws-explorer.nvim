@@ -13,6 +13,13 @@ function M.check()
     vim.health.error('Neovim >= 0.10 is required for async vim.system support')
   end
 
+  local ok_snacks, Snacks = pcall(require, 'snacks')
+  if ok_snacks and Snacks and Snacks.picker then
+    vim.health.ok('snacks.nvim detected (Snacks.picker available)')
+  else
+    vim.health.error('folke/snacks.nvim is required for the AWS Explorer sidebar and pickers')
+  end
+
   local aws_bin = cli.resolve_bin()
   if vim.fn.executable(aws_bin) == 1 then
     local res = vim.system({ aws_bin, '--version' }, { text = true, timeout = 5000 }):wait()
