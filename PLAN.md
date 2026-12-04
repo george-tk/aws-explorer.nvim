@@ -27,9 +27,14 @@ An interactive AWS Explorer for Neovim inspired by **AWS Toolkit for VS Code**, 
 3. **Inline Tree Input with Live Overwrite Warnings**:
    - Naming/renaming (`a`, `A`, `n`, and the final name step of `m`, `c`, `u`, `x`) opens a 1-line floating box **anchored directly on the tree row** in the right sidebar, prefilled with the default name.
    - As you type (`TextChangedI`), it checks sibling names in that folder/directory—if the name collides, the border flips to `DiagnosticWarn` with an `OVERWRITES existing!` footer immediately.
-4. **Service-Pluggable Tree Architecture (Scales to All AWS Services)**:
-   - Services under `lua/aws-explorer/services/` implement `{ id, name, root_node, fetch_children, actions }` and keep raw CLI calls in `M.ops.*` (decoupled from UI for clean Floci testing).
-   - Adding CloudWatch Logs, Secrets Manager, SSM Parameter Store, DynamoDB, SQS, Lambda, or EC2 requires zero new UI code—they automatically inherit fuzzy search, icons, inline input, and `RightPanel` docking.
+4. **Continuous `h` / `l` Zoom Axis & Minimalist Design (Applies to All Services)**:
+   - Navigation flows on one seamless horizontal axis with zero extra back-keys:
+     **`Accounts / Profiles` ⇄ `Services Home` ⇄ `Service View` ⇄ `Resource Children` ⇄ `Picker / Editor`**
+     - `l` / `<M-l>` / `<CR>` zooms in (activate account/role → enter service → expand resource → open picker/editor).
+     - `h` / `<M-h>` zooms out (close picker back to exact sidebar row → collapse/parent → Services Home → Accounts / Profiles).
+   - Services under `lua/aws-explorer/services/` implement `{ id, name, root_node, fetch_children, keymaps, ... }` and keep raw CLI calls in `M.ops.*`.
+   - **Universal Verb Grammar**: Every service and picker shares the same key meanings (`l`/`<CR>` open/primary, `h` back/close, `K` full metadata details popup at `zindex=200`, `a` add/create, `n` rename, `D` context-aware delete/purge/clear, `y`/`Y` yank, `r` refresh, `/` filter, `?` full plain-English help popup, `x` action palette).
+   - **Minimalist Pickers**: Wide left list (56%) with clean 2-column rows (`YYYY-MM-DD HH:MM:SS` + primary identifier, zero shorthand clutter or redundant row icons); right preview (44%) shows pure formatted payload/JSON only; short never-clipped winbar (`l:<primary> · K:details · ?:keys`) with full details in `K` and full keys in `?`.
 5. **Safe by Default**:
    - `<CR>` / `o` / `l` in browse mode opens a **read-only preview**; explicit `e` is required to enter live `s3://` edit mode.
    - Destructive actions (`d`) require confirmation; `read_only = true` blocks all writes per profile/preset.
@@ -132,14 +137,47 @@ require('aws-explorer').setup({
 - [x] Polish `README.md` and add vimdoc (`doc/aws-explorer.txt`).
 - [ ] Merge `dev` -> `main` for `v0.1.0` when ready.
 
-### Phase 5: Future AWS Services (Pluggable Snacks Tree Providers)
-Each service plugs into `services/init.lua` and automatically inherits fuzzy search, right-docked Snacks sidebar, `<M-h/j/k/l>`, inline input, and `K` inspection:
-1. **CloudWatch Logs**: Log groups -> streams -> preview/tail in editor buffer.
-2. **Secrets Manager & SSM Parameter Store**: Hierarchical `/path/tree` browsing, masked preview with reveal toggle, `e` live edit (`:w` updates value).
-3. **DynamoDB**: Tables -> key schema inspection, scan/query preview, item JSON editor.
-4. **SQS**: Queues with message counts, peek/send/purge messages.
-5. **Lambda**: Functions -> config/env inspection, invoke with JSON payload buffer, upload ZIP via docked `Snacks.explorer`.
-6. **EC2 / ECS**: Running instances/services, copy IPs, launch SSM Session Manager terminal.
+### Phase 5: Multi-Service Expansion (Services Home → Dedicated Per-Service Views)
+
+#### Phase 5A: Shared Primitives & Services Home Menu
+- [x] **Services Home → Per-Service View** in `ui/drawer.lua` (`active_service` in-place view swap, fluid `h` at depth 0 back to Services Home, `:AwsExplorer [service]` direct jump).
+- [x] **Dynamic `svc.keymaps` binder** driving buffer-local per-service keymaps, context-aware `?` help, and `x` fuzzy Action Palette (`read_only` aware).
+- [x] **`config.services`** ordered enable list (`{ 's3', 'sqs', ... }`) + service glyphs in `ui/icons.lua`.
+- [x] **`ui/buffer_editor.lua`**: Reusable scratch-buffer editor + `BufWriteCmd` `:w` write-back (with `sensitive = true` zero-disk mode).
+- [x] **`ui/metrics.lua`**: Batched CloudWatch `get-metric-data` sparkline & stats dashboard (`1`–`5` timeframes, `s` stat cycle, `r` refresh, `a` 30s auto-refresh).
+
+#### Phase 5B: SQS *(First New Service)*
+- [x] Expandable queue nodes with live `visible · in-flight` counts, `.fifo` & `→DLQ` badges, expanding into 3 children: **`Messages`**, **`Sent History`**, **`Templates`**.
+- [x] Metadata-only left pane in all 3 pickers (full pretty-printed JSON in right preview) with unified verb grammar (`l`/`<CR>` open/send, `h` close, `s` send, `t` save as template, `n` rename template, `a` add queue/template, `y` yank, `D` delete/purge/clear, `r` re-poll).
+- [x] Strict `profile + region + queue_name` separated `history` + `templates` store (`0600` perms) + nested-object JSON composer.
+- [x] `d` **DLQ Redrive** (`start-message-move-task` + progress); `g` **Go to linked DLQ**; `M` **Queue Metrics**; `K` full attributes/tags; `y`/`Y` yank URL/ARN.
+
+#### Phase 5C: Secrets Manager
+- [ ] Secrets tree (optional `/` prefix grouping, last-changed & rotation badges).
+- [ ] `l`/`p` masked-by-default preview (`R` to reveal, `sensitive = true` zero disk persistence); `c` copy raw value; `k` **Copy JSON Key** fuzzy picker.
+- [ ] `e` edit secret (`ui/buffer_editor.lua` → `put-secret-value`); `v` **Version History & `:diffthis`**; `o` rotate; `u` restore; `a`/`D` create/delete; `K` inspect; `y`/`Y` yank name/ARN.
+
+#### Phase 5D: CloudWatch (Logs, Live Tail, Insights & Alarms)
+- [ ] Add `cli.stream()` + `ui/log_viewer.lua` (timestamp/level highlights, `J` JSON pretty-print, `<Space>` pause/resume tail, `/` filter, `S` save).
+- [ ] Tree: `Log Groups` (auto-expanded) → `Log Streams` (paginated) + `Alarms` (sorted `ALARM` first).
+- [ ] `l`/`p` recent log events / alarm history; `t` **Live Tail** (`aws logs tail --follow`); `f` filter events; `Q` **Logs Insights** query buffer; `T` retention; `M` alarm metric chart; `D` delete.
+- [ ] Export `cloudwatch.open_log_group()` / `tail_log_group()` for Lambda & RDS.
+
+#### Phase 5E: EC2 (Sessions, Bastion Port Forwarding, Metrics & Security Groups)
+- [ ] Add `cli.terminal()` (interactive `Snacks.terminal` with active profile, region, endpoint & ephemeral SSO role creds) + `session-manager-plugin` check in `:checkhealth`.
+- [ ] Tree: `Instances` (auto-expanded, `Name` tag + state icon + type/IP meta) + `Security Groups` (inbound/outbound rules inspector).
+- [ ] `s` **SSM Session**; `f` **SSM Port Forward** (local port or remote host via bastion, active tunnel tracker); `S` SSH / EC2 Instance Connect fallback; `c` SSM Run Command; `o` console output.
+- [ ] `M` **Instance Metrics** (CPU, Network, EBS, StatusCheck + auto-detected `CWAgent` mem/disk); `b` start/stop/reboot; `D` terminate (double-confirm ID); `K`/`p` full card; `y`/`Y` yank ID/IP/ARN.
+
+#### Phase 5F: Lambda
+- [ ] Tree: Functions (runtime + memory/timeout meta) → `Environment Variables`, `Aliases & Versions`, `Event Source Mappings`, `Logs`.
+- [ ] `i` **Invoke Function** (persisted JSON payload buffer → Response JSON + decoded `LogResult` tail + duration/billed/memory).
+- [ ] `t` **Tail Logs** (`/aws/lambda/<fn>`); `e` edit env vars (`ui/buffer_editor.lua`); `c` download & browse deployed code; `M` **Function Metrics**; `K`/`p` config; `D` delete; `y`/`Y` yank name/ARN.
+
+#### Phase 5G: RDS (Instances, Clusters, Metrics, Logs, Snapshots & `sqmeow.nvim` Tunnel)
+- [ ] Tree: `DB Instances` (auto-expanded) & `DB Clusters` (Aurora) with engine icons, status badges, class/version meta.
+- [ ] `c` **Connect / Tunnel**: (1) EC2 SSM bastion port-forward to `localhost:<port>` + copy `sqmeow.nvim`-ready connection URI; (2) interactive `psql`/`mysql` terminal; (3) IAM DB auth token (`T` quick copy).
+- [ ] `M` **DB Metrics** (CPU, connections, memory, storage, IOPS, latency); `t` DB log files (`ui/log_viewer.lua` + CloudWatch export link); `s`/`a` list & create snapshots; `b` start/stop/reboot; `K`/`p` card; `y`/`Y` yank endpoint/ARN.
 
 ### Backlog / Tech Debt
 - [ ] **Favorites / Pinning (`f` in `P`)**: Pin frequently used accounts/roles to the top of the `P` switcher (persisted in `stdpath('state')`).

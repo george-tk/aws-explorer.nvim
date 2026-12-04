@@ -1,7 +1,14 @@
+local config = require('aws-explorer.config')
+
 local M = {}
 
 local registry = {}
 local order = {}
+
+local BUILTIN = {
+  s3 = 'aws-explorer.services.s3',
+  sqs = 'aws-explorer.services.sqs',
+}
 
 ---@param service table
 function M.register(service)
@@ -26,9 +33,17 @@ function M.get(id)
   return registry[id]
 end
 
+function M.reset()
+  registry = {}
+  order = {}
+end
+
 function M.load_defaults()
-  if not registry['s3'] then
-    M.register(require('aws-explorer.services.s3'))
+  local wanted = config.get().services or { 's3', 'sqs' }
+  for _, id in ipairs(wanted) do
+    if not registry[id] and BUILTIN[id] then
+      M.register(require(BUILTIN[id]))
+    end
   end
 end
 

@@ -29,6 +29,8 @@ local main_picker = nil
 local active_picker = nil
 local pick_session = nil
 local profile_mode = false
+local active_service = nil
+local bound_mode_keys = {}
 local expanded = {}
 local cache = {}
 local loading = {}
@@ -135,14 +137,17 @@ local function build_winbar(override_title)
   end
   local raw_name = ctx.display_name or ctx.profile or 'default'
   local region = ctx.region or 'unset'
+  local svc = active_service and services.get(active_service) or nil
+  local left_icon = svc and (svc.root_node().icon or icons.glyphs.aws) or icons.glyphs.aws
+  local left_text = svc and (svc.name .. ' · ' .. raw_name) or raw_name
   local max_left = math.max(10, (config.get().ui.drawer.width or 38) - #region - 7)
-  if #raw_name > max_left then
-    raw_name = '…' .. raw_name:sub(-(max_left - 1))
+  if #left_text > max_left then
+    left_text = '…' .. left_text:sub(-(max_left - 1))
   end
-  local prof = raw_name:gsub('%%', '%%%%')
+  local prof = left_text:gsub('%%', '%%%%')
   local safe_region = region:gsub('%%', '%%%%')
   return ('%%#AwsExplorerWinbar# %s %s %%<%%=%%#AwsExplorerMeta#%s%%*%s '):format(
-    icons.glyphs.aws,
+    left_icon,
     prof,
     safe_region,
     badge
@@ -285,12 +290,19 @@ local function build_title()
   elseif ctx.read_only then
     badge = ' [RO]'
   end
-  return ('%s AWS [%s · %s]%s'):format(
-    icons.glyphs.aws,
+  local svc = active_service and services.get(active_service) or nil
+  local prefix = svc and (svc.name .. ' ') or 'AWS '
+  return ('%s %s[%s · %s]%s'):format(
+    svc and (svc.root_node().icon or icons.glyphs.aws) or icons.glyphs.aws,
+    prefix,
     ctx.profile or 'default',
     ctx.region or 'unset',
     badge
   )
+end
+
+function M.active_service()
+  return active_service
 end
 
 function M.is_open()
@@ -326,7 +338,7 @@ end
 
 function M.list_win(picker)
   local p = picker or active_picker or main_picker
-  if p and p.list and p.list.win and vim.api.nvim_win_is_valid(p.list.win.win) then
+  if p and p.list and p.list.win and type(p.list.win.win) == 'number' and vim.api.nvim_win_is_valid(p.list.win.win) then
     return p.list.win.win
   end
   return vim.api.nvim_get_current_win()
@@ -590,8 +602,105 @@ function M.build_items()
     end
   end
 
-  for _, svc in ipairs(services.all()) do
-    append(svc.root_node(), 0, nil)
+  if not active_service then
+    for _, svc in ipairs(services.all()) do
+      local root = svc.root_node()
+      local entry = vim.tbl_extend('force', {}, root, {
+        kind = 'service_entry',
+        expandable = false,
+        meta = root.meta or icons.glyphs.collapsed,
+      })
+      table.insert(items, {
+        text = (svc.name or svc.id) .. ' ' .. (svc.id or ''),
+        node = entry,
+        depth = 0,
+        parent_id = nil,
+      })
+    end
+    return items
+  end
+
+  local svc = services.get(active_service)
+  if not svc then
+    return items
+  end
+  local root = svc.root_node()
+
+  if loading[root.id] then
+    table.insert(items, {
+      text = 'loading',
+      node = {
+        id = root.id .. '::loading',
+        service = active_service,
+        kind = 'loading',
+        label = 'loading...',
+        icon = icons.glyphs.loading,
+        icon_hl = 'AwsExplorerLoading',
+        hl = 'AwsExplorerLoading',
+      },
+      depth = 0,
+      parent_id = root.id,
+    })
+    return items
+  end
+
+  if errors[root.id] then
+    table.insert(items, {
+      text = 'error ' .. errors[root.id],
+      node = {
+        id = root.id .. '::error',
+        service = active_service,
+        kind = 'error',
+        label = errors[root.id]:gsub('\n', ' '),
+        icon = icons.glyphs.error,
+        icon_hl = 'AwsExplorerError',
+        hl = 'AwsExplorerError',
+      },
+      depth = 0,
+      parent_id = root.id,
+    })
+    return items
+  end
+
+  local children = cache[root.id]
+  if not children then
+    table.insert(items, {
+      text = 'loading',
+      node = {
+        id = root.id .. '::loading',
+        service = active_service,
+        kind = 'loading',
+        label = 'loading...',
+        icon = icons.glyphs.loading,
+        icon_hl = 'AwsExplorerLoading',
+        hl = 'AwsExplorerLoading',
+      },
+      depth = 0,
+      parent_id = root.id,
+    })
+    return items
+  end
+
+  if #children == 0 then
+    table.insert(items, {
+      text = '(empty)',
+      node = {
+        id = root.id .. '::empty',
+        service = active_service,
+        kind = 'empty',
+        label = '(empty)',
+        icon = icons.glyphs.empty,
+        icon_hl = 'AwsExplorerMeta',
+        hl = 'AwsExplorerMeta',
+      },
+      depth = 0,
+      parent_id = root.id,
+    })
+    return items
+  end
+
+  for _, child in ipairs(children) do
+    append(child, 0, root.id)
   end
 
   return items
@@ -664,6 +773,12 @@ local function collapse_or_parent(picker)
   if node.expandable and expanded[node.id] then
     expanded[node.id] = nil
     refresh_picker_view(picker, node.id)
+  elseif item.depth and item.depth > 0 then
+    jump_to_parent(picker)
+  elseif active_service and not pick_session then
+    M.leave_service(picker)
+  elseif not active_service and not pick_session then
+    M.actions.switch_profile(picker)
   else
     jump_to_parent(picker)
   end
@@ -673,10 +788,130 @@ local function dispatch_service(method)
   return function(picker)
     local item = picker:current()
     local node = item and item.node
-    local svc = node and services.get(node.service)
-    if svc and svc[method] then
-      svc[method](node, M, picker)
+    local svc_id = (node and node.service) or active_service
+    local svc = svc_id and services.get(svc_id) or nil
+    if not svc or not svc[method] then
+      return
     end
+    if not node or node.kind == 'empty' or node.kind == 'error' or node.kind == 'loading' then
+      if method == 'create' then
+        node = svc.root_node()
+      else
+        return
+      end
+    end
+    svc[method](node, M, picker)
+  end
+end
+
+local function clear_mode_keymaps(picker)
+  local p = picker or main_picker
+  local buf = p and p.list and p.list.win and p.list.win.buf
+  if not (buf and vim.api.nvim_buf_is_valid(buf)) then
+    bound_mode_keys = {}
+    return
+  end
+  for _, key in ipairs(bound_mode_keys) do
+    pcall(vim.keymap.del, 'n', key, { buffer = buf })
+  end
+  bound_mode_keys = {}
+end
+
+local function sync_mode_keymaps(picker)
+  local p = picker or main_picker
+  clear_mode_keymaps(p)
+  local buf = p and p.list and p.list.win and p.list.win.buf
+  if not (buf and vim.api.nvim_buf_is_valid(buf)) then
+    return
+  end
+
+  local function bind(key, desc, fn)
+    vim.keymap.set('n', key, fn, { buffer = buf, silent = true, nowait = true, desc = desc })
+    table.insert(bound_mode_keys, key)
+  end
+
+  if profile_mode then
+    bind('M', 'Toggle read-only lock', function()
+      local item = p:current()
+      local node = item and item.node
+      if node and (node.kind == 'profile' or node.kind == 'sso_role') and node.target_key then
+        local ro = state.toggle_read_only(node.target_key)
+        vim.notify(
+          ('%s is now %s'):format(node.name, ro and 'read-only (󰌾)' or 'writable'),
+          vim.log.levels.INFO,
+          { title = 'AWS Explorer' }
+        )
+        refresh_picker_view(p, node.id)
+      end
+    end)
+    bind('s', 'Toggle account sort', function()
+      local mode = state.toggle_account_sort()
+      vim.notify(
+        'Account sort: ' .. (mode == 'recent' and 'Recently Used' or 'Alphabetical (A-Z)'),
+        vim.log.levels.INFO,
+        { title = 'AWS Explorer' }
+      )
+      refresh_picker_view(p)
+    end)
+    bind('n', 'Rename SSO portal', function()
+      local item = p:current()
+      profiles_ui.rename_portal(item and item.node, M.list_win(p), function(fid)
+        refresh_picker_view(p, fid)
+      end)
+    end)
+    return
+  end
+
+  if active_service then
+    local svc = services.get(active_service)
+    for _, km in ipairs((svc and svc.keymaps) or {}) do
+      bind(km.key, km.desc or km.fn, function()
+        dispatch_service(km.fn)(p)
+      end)
+    end
+  end
+end
+
+---@param service_id string
+---@param picker? table
+function M.enter_service(service_id, picker)
+  services.load_defaults()
+  local svc = services.get(service_id)
+  if not svc then
+    vim.notify('Unknown AWS service: ' .. tostring(service_id), vim.log.levels.WARN, { title = 'AWS Explorer' })
+    return
+  end
+  local p = picker or main_picker
+  active_service = service_id
+  profile_mode = false
+  pick_session = nil
+  search_mode = false
+  search_index = nil
+  local root = svc.root_node()
+  expanded[root.id] = true
+  if picker_alive(p) then
+    sync_mode_keymaps(p)
+    apply_picker_chrome(p)
+    if cache[root.id] then
+      refresh_picker_view(p)
+    else
+      fetch_node(root, p)
+    end
+  end
+end
+
+---@param picker? table
+function M.leave_service(picker)
+  local prev = active_service
+  active_service = nil
+  search_mode = false
+  search_index = nil
+  pick_session = nil
+  local p = picker or main_picker
+  if picker_alive(p) then
+    sync_mode_keymaps(p)
+    apply_picker_chrome(p)
+    refresh_picker_view(p, prev and (prev .. '::root') or nil)
   end
 end
 
@@ -689,9 +924,11 @@ function M.actions.refresh_all(picker)
     apply_picker_chrome(p)
   end
   refresh_picker_view(p)
-  for _, svc in ipairs(services.all()) do
-    local root = svc.root_node()
-    if expanded[root.id] then
+  if active_service then
+    local svc = services.get(active_service)
+    if svc then
+      local root = svc.root_node()
+      expanded[root.id] = true
       fetch_node(root, p)
     end
   end
@@ -708,6 +945,7 @@ function M.actions.switch_profile(picker)
   profile_mode = not profile_mode
   pick_session = nil
   search_mode = false
+  sync_mode_keymaps(p)
   apply_picker_chrome(p)
   if profile_mode then
     profiles_ui.on_open(function(fid)
@@ -801,31 +1039,130 @@ function M.actions.switch_region(picker)
   end)
 end
 
-function M.actions.help()
-  popup.show('AWS Explorer Keymaps', {
-    ' l / <M-l> / <CR> / o   Expand/collapse node, or preview S3 object',
-    ' h / <M-h>              Collapse node, or jump to parent',
-    ' p                      Read-only preview of S3 object',
-    ' e                      Open S3 object in editable s3:// buffer',
-    ' n                      Rename S3 object/folder inline in tree',
-    ' K                      Show bucket/object metadata popup',
-    ' a                      Create bucket (on S3) or folder inline',
-    ' A                      Create new file inline & open in buffer',
-    ' u                      Upload local file/folder (Snacks.explorer)',
-    ' d                      Download to local folder (Snacks.explorer)',
-    ' D                      Delete object, prefix, or bucket',
-    ' m / c                  Move or Copy (docked S3 pick-mode)',
-    ' y / Y                  Yank s3:// URI / Yank ARN',
-    ' / / i                  Fuzzy search loaded tree',
-    ' r / R                  Refresh current node / Refresh all',
-    ' P / G                  Profiles & SSO Accounts / Switch region',
-    ' W / L                  Whoami identity popup / Force SSO login',
-    ' M / s                  Toggle read-only lock / Toggle A-Z vs Recent sort (in P)',
-    ' ? / q                  Show help / Close explorer',
-  })
+---@param service_id? string
+---@return table[]
+function M.action_items(service_id)
+  services.load_defaults()
+  local sid = service_id or active_service
+  local svc = sid and services.get(sid) or nil
+  if not svc then
+    return {}
+  end
+  local ro = state.context().read_only
+  local out = {}
+  local function add(key, desc, fn, mutating)
+    if svc[fn] then
+      local label = ('[%s] %s%s'):format(key, desc, (mutating and ro) and ' [read-only]' or '')
+      table.insert(out, { key = key, desc = desc, fn = fn, mutating = mutating == true, label = label })
+    end
+  end
+
+  add('p', 'Preview', 'preview', false)
+  add('e', 'Edit in buffer', 'edit', true)
+  add('K', 'Inspect metadata', 'inspect', false)
+  add('a', 'Create', 'create', true)
+  add('D', 'Delete', 'delete', true)
+  add('y', 'Yank URI / URL / ID', 'yank_uri', false)
+  add('Y', 'Yank ARN', 'yank_arn', false)
+
+  for _, km in ipairs(svc.keymaps or {}) do
+    add(km.key, km.desc or km.fn, km.fn, km.mutating)
+  end
+  return out
 end
 
-function M.open()
+function M.actions.palette(picker)
+  if profile_mode or not active_service then
+    return
+  end
+  local items = M.action_items(active_service)
+  if #items == 0 then
+    return
+  end
+  local svc = services.get(active_service)
+  vim.ui.select(items, {
+    prompt = (svc and svc.name or active_service) .. ' Actions',
+    format_item = function(it)
+      return it.label
+    end,
+  }, function(choice)
+    if choice then
+      dispatch_service(choice.fn)(picker)
+    end
+  end)
+end
+
+---@return string[]
+function M.help_lines()
+  if profile_mode then
+    return {
+      ' l / <M-l> / <CR>       Expand portal / Activate profile or role',
+      ' h / <M-h>              Collapse portal / Jump to parent',
+      ' a                      Add SSO portal or local endpoint wizard',
+      ' n                      Rename SSO portal display alias',
+      ' K                      Inspect profile / portal details',
+      ' M                      Toggle read-only lock (󰌾)',
+      ' s                      Toggle Recently Used vs A-Z account sort',
+      ' L                      Force aws sso login for portal',
+      ' Esc / P / q            Return to AWS Explorer',
+    }
+  end
+
+  if not active_service then
+    return {
+      ' l / <M-l> / <CR>       Enter selected AWS service',
+      ' h / <M-h>              Accounts & Profiles menu',
+      ' / / i                  Filter services',
+      ' P / G                  Profiles & SSO Accounts / Switch region',
+      ' W / L                  Whoami identity / Force SSO login',
+      ' R                      Refresh all caches',
+      ' ? / q                  Show help / Close explorer',
+    }
+  end
+
+  local svc = services.get(active_service)
+  local lines = {
+    ' l / <M-l> / <CR> / o   Expand/collapse node or open primary view',
+    ' h / <M-h>              Collapse / parent / back to Services Home',
+    ' x                      Service Action Palette (fuzzy menu)',
+    ' p / K                  Preview / Inspect metadata',
+  }
+  if svc and svc.edit then
+    table.insert(lines, ' e                      Edit in buffer (:w to save)')
+  end
+  if svc and (svc.create or svc.delete) then
+    table.insert(lines, ' a / D                  Create / Delete')
+  end
+  if svc and (svc.yank_uri or svc.yank_arn) then
+    table.insert(lines, ' y / Y                  Yank URI/URL/ID / Yank ARN')
+  end
+  for _, km in ipairs((svc and svc.keymaps) or {}) do
+    table.insert(lines, string.format(' %-22s %s', km.key, km.desc or km.fn))
+  end
+  vim.list_extend(lines, {
+    ' / / i                  Fuzzy search loaded tree',
+    ' r / R                  Refresh current node / Refresh all',
+    ' P / G / W / L          Profiles / Region / Whoami / SSO Login',
+    ' ? / q                  Show help / Close explorer',
+  })
+  return lines
+end
+
+function M.actions.help()
+  local title = 'AWS Explorer Keymaps'
+  if profile_mode then
+    title = 'Profiles & SSO Keymaps'
+  elseif active_service then
+    local svc = services.get(active_service)
+    title = (svc and svc.name or active_service) .. ' Keymaps'
+  else
+    title = 'Services Home Keymaps'
+  end
+  popup.show(title, M.help_lines())
+end
+
+---@param service_id? string
+function M.open(service_id)
   local Snacks = require_snacks()
   if not Snacks then
     return nil
@@ -834,17 +1171,26 @@ function M.open()
   services.load_defaults()
 
   if picker_alive(main_picker) then
+    if service_id then
+      M.enter_service(service_id, main_picker)
+    end
     main_picker:focus('list')
     return main_picker
   end
 
-  local s3 = services.get('s3')
+  if service_id and services.get(service_id) then
+    active_service = service_id
+  end
+
   local need_initial_fetch = false
-  if s3 then
-    local root = s3.root_node()
-    if not expanded[root.id] and not cache[root.id] then
-      expanded[root.id] = true
-      need_initial_fetch = true
+  if active_service then
+    local svc = services.get(active_service)
+    if svc then
+      local root = svc.root_node()
+      if not cache[root.id] then
+        expanded[root.id] = true
+        need_initial_fetch = true
+      end
     end
   end
 
@@ -860,6 +1206,7 @@ function M.open()
           profile_mode = false
           state.set_profile(profile_name)
           identity.invalidate()
+          sync_mode_keymaps(picker)
           M.actions.refresh_all(picker)
           vim.notify('Switched AWS target to ' .. profile_name, vim.log.levels.INFO, { title = 'AWS Explorer' })
         end,
@@ -867,6 +1214,7 @@ function M.open()
           profile_mode = false
           state.set_sso_role(opts)
           identity.invalidate()
+          sync_mode_keymaps(picker)
           M.actions.refresh_all(picker)
           vim.notify(
             ('Connected to %s · %s'):format(opts.account_name or opts.account_id, opts.role_name),
@@ -926,6 +1274,10 @@ function M.open()
     local item = picker:current()
     local node = item and item.node
     if not node then
+      return
+    end
+    if node.kind == 'service_entry' and node.service then
+      M.enter_service(node.service, picker)
       return
     end
     if node.kind == 'load_more' then
@@ -994,13 +1346,18 @@ function M.open()
     on_show = function(picker)
       active_picker = picker
       tag_panel_buffers(picker)
+      sync_mode_keymaps(picker)
       apply_picker_chrome(picker)
       vim.schedule(function()
+        sync_mode_keymaps(picker)
         apply_picker_chrome(picker)
       end)
-      if need_initial_fetch and s3 then
-        need_initial_fetch = false
-        fetch_node(s3.root_node(), picker)
+      if need_initial_fetch and active_service then
+        local svc = services.get(active_service)
+        if svc then
+          need_initial_fetch = false
+          fetch_node(svc.root_node(), picker)
+        end
       end
     end,
     on_close = function(picker)
@@ -1008,6 +1365,7 @@ function M.open()
         main_picker = nil
         pick_session = nil
         profile_mode = false
+        bound_mode_keys = {}
       end
       if active_picker == picker then
         active_picker = nil
@@ -1029,6 +1387,25 @@ function M.open()
       aws_close_or_cancel = function(picker)
         if profile_mode then
           profile_mode = false
+          sync_mode_keymaps(picker)
+          apply_picker_chrome(picker)
+          refresh_picker_view(picker)
+          return
+        end
+        if pick_session then
+          exit_pick_mode(picker)
+          return
+        end
+        if active_service then
+          M.leave_service(picker)
+          return
+        end
+        picker:close()
+      end,
+      aws_close = function(picker)
+        if profile_mode then
+          profile_mode = false
+          sync_mode_keymaps(picker)
           apply_picker_chrome(picker)
           refresh_picker_view(picker)
           return
@@ -1039,19 +1416,12 @@ function M.open()
         end
         picker:close()
       end,
+      aws_palette = function(picker)
+        M.actions.palette(picker)
+      end,
       aws_collapse = collapse_or_parent,
       aws_preview = dispatch_service('preview'),
       aws_edit = dispatch_service('edit'),
-      aws_rename = function(picker)
-        if profile_mode then
-          local item = picker:current()
-          profiles_ui.rename_portal(item and item.node, M.list_win(picker), function(fid)
-            refresh_picker_view(picker, fid)
-          end)
-          return
-        end
-        dispatch_service('rename')(picker)
-      end,
       aws_inspect = function(picker)
         if profile_mode then
           local item = picker:current()
@@ -1059,17 +1429,6 @@ function M.open()
           return
         end
         dispatch_service('inspect')(picker)
-      end,
-      aws_toggle_sort = function(picker)
-        if profile_mode then
-          local mode = state.toggle_account_sort()
-          vim.notify(
-            'Account sort: ' .. (mode == 'recent' and 'Recently Used' or 'Alphabetical (A-Z)'),
-            vim.log.levels.INFO,
-            { title = 'AWS Explorer' }
-          )
-          refresh_picker_view(picker)
-        end
       end,
       aws_create = function(picker)
         if profile_mode then
@@ -1087,33 +1446,13 @@ function M.open()
         end
         dispatch_service('create')(picker)
       end,
-      aws_toggle_ro = function(picker)
-        if profile_mode then
-          local item = picker:current()
-          local node = item and item.node
-          if node and (node.kind == 'profile' or node.kind == 'sso_role') and node.target_key then
-            local ro = state.toggle_read_only(node.target_key)
-            vim.notify(
-              ('%s is now %s'):format(node.name, ro and 'read-only (󰌾)' or 'writable'),
-              vim.log.levels.INFO,
-              { title = 'AWS Explorer' }
-            )
-            refresh_picker_view(picker, node.id)
-          end
-        end
-      end,
       aws_whoami = function()
         M.actions.whoami()
       end,
       aws_login = function(picker)
         M.actions.sso_login(picker)
       end,
-      aws_create_file = dispatch_service('create_file'),
-      aws_upload = dispatch_service('upload'),
-      aws_download = dispatch_service('download'),
       aws_delete = dispatch_service('delete'),
-      aws_move = dispatch_service('move'),
-      aws_copy = dispatch_service('copy'),
       aws_yank_uri = dispatch_service('yank_uri'),
       aws_yank_arn = dispatch_service('yank_arn'),
       aws_refresh = refresh_node,
@@ -1156,17 +1495,12 @@ function M.open()
           ['<M-h>'] = 'aws_collapse',
           ['<M-j>'] = 'list_down',
           ['<M-k>'] = 'list_up',
+          ['x'] = 'aws_palette',
           ['p'] = 'aws_preview',
           ['e'] = 'aws_edit',
-          ['n'] = 'aws_rename',
           ['K'] = 'aws_inspect',
           ['a'] = 'aws_create',
-          ['A'] = 'aws_create_file',
-          ['u'] = 'aws_upload',
-          ['d'] = 'aws_download',
           ['D'] = 'aws_delete',
-          ['m'] = 'aws_move',
-          ['c'] = 'aws_copy',
           ['y'] = 'aws_yank_uri',
           ['Y'] = 'aws_yank_arn',
           ['r'] = 'aws_refresh',
@@ -1175,10 +1509,8 @@ function M.open()
           ['G'] = 'aws_region',
           ['W'] = 'aws_whoami',
           ['L'] = 'aws_login',
-          ['M'] = 'aws_toggle_ro',
-          ['s'] = 'aws_toggle_sort',
           ['?'] = 'aws_help',
-          ['q'] = 'aws_close_or_cancel',
+          ['q'] = 'aws_close',
           ['<Esc>'] = 'aws_close_or_cancel',
         },
       },
@@ -1404,6 +1736,8 @@ function M.reset()
   active_picker = nil
   pick_session = nil
   profile_mode = false
+  active_service = nil
+  bound_mode_keys = {}
   profiles_ui.reset()
   expanded = {}
   cache = {}

@@ -7,8 +7,8 @@ local M = {}
 
 local command_registered = false
 
-function M.open()
-  return drawer.open()
+function M.open(service_id)
+  return drawer.open(service_id)
 end
 
 function M.close()
@@ -30,7 +30,9 @@ local function register_commands()
     if sub == 'toggle' then
       drawer.toggle()
     elseif sub == 'open' then
-      drawer.open()
+      drawer.open(opts.fargs[2])
+    elseif sub == 's3' or sub == 'sqs' then
+      drawer.open(sub)
     elseif sub == 'close' then
       drawer.close()
     elseif sub == 'health' then
@@ -81,7 +83,7 @@ local function register_commands()
     complete = function(_, line)
       local parts = vim.split(line, '%s+', { trimempty = true })
       if #parts <= 2 then
-        return { 'toggle', 'open', 'close', 'profile', 'region', 'login', 'whoami', 'sso', 'status', 'health' }
+        return { 'toggle', 'open', 'close', 's3', 'sqs', 'profile', 'region', 'login', 'whoami', 'sso', 'status', 'health' }
       end
       if parts[2] == 'profile' then
         return cli.list_profiles()

@@ -59,44 +59,71 @@ local function with_stubbed_s3(fn)
   end
 end
 
-T['drawer.open launches Snacks.picker sidebar and renders S3 buckets'] = function()
+T['drawer.open lands on Services Home and enters S3 service view cleanly'] = function()
   with_stubbed_s3(function()
     local p = drawer.open()
     assert(p ~= nil, 'Snacks picker should open')
     assert(drawer.is_open(), 'drawer.is_open() should be true')
+    eq(drawer.active_service(), nil, 'default open lands on Services Home')
+
+    local home_items = drawer.build_items()
+    assert(#home_items >= 2, 'Services Home should list S3 and SQS')
+    eq(home_items[1].node.kind, 'service_entry')
+    eq(home_items[1].node.service, 's3')
+
+    drawer.enter_service('s3', p)
+    eq(drawer.active_service(), 's3')
     vim.wait(1000, function()
       return drawer.get_cached('s3::root') ~= nil
     end, 20)
-    local items = drawer.build_items()
-    eq(#items, 2, 'expected S3 root + demo bucket')
-    eq(items[1].node.id, 's3::root')
-    eq(items[2].node.id, 's3::bucket::demo')
+    local s3_items = drawer.build_items()
+    eq(#s3_items, 1, 'S3 view renders buckets directly at depth 0')
+    eq(s3_items[1].node.id, 's3::bucket::demo')
+    eq(s3_items[1].depth, 0)
+
+    drawer.leave_service(p)
+    eq(drawer.active_service(), nil, 'leave_service returns to Services Home')
+
+    -- Pressing h (aws_collapse) on a collapsed top-level node returns to Services Home
+    drawer.enter_service('s3', p)
+    vim.wait(300, function()
+      return drawer.get_cached('s3::root') ~= nil
+    end, 20)
+    p.list:view(1, nil, true)
+    p:action('aws_collapse')
+    eq(drawer.active_service(), nil, 'h on collapsed depth-0 node returns to Services Home')
+
+    -- Pressing h on Services Home opens Accounts / Profiles menu
+    p:action('aws_collapse')
+    local prof_help = table.concat(drawer.help_lines(), '\n')
+    assert(prof_help:find('Expand portal', 1, true) ~= nil, 'h on Services Home should enter Accounts/Profiles menu')
   end)
 end
 
-T['drawer.build_items flattens nested cached children with depth and parent_id'] = function()
+T['drawer.action_items and help_lines adapt to active service and read_only'] = function()
   with_stubbed_s3(function()
-    drawer.set_cached('s3::root', {
-      {
-        id = 's3::bucket::demo',
-        service = 's3',
-        kind = 'bucket',
-        bucket = 'demo',
-        prefix = '',
-        name = 'demo',
-        label = 'demo',
-        expandable = true,
-      },
-    })
-    local items_collapsed = drawer.build_items()
-    eq(#items_collapsed, 1, 'collapsed root shows only S3')
-    eq(items_collapsed[1].depth, 0)
+    local home_help = table.concat(drawer.help_lines(), '\n')
+    assert(home_help:find('Enter selected AWS service', 1, true) ~= nil, 'Services Home help expected')
+
+    drawer.enter_service('sqs')
+    local sqs_help = table.concat(drawer.help_lines(), '\n')
+    assert(sqs_help:find('Send message', 1, true) ~= nil, 'SQS help should list svc.keymaps')
+
+    local items = drawer.action_items('sqs')
+    local found_send = false
+    for _, it in ipairs(items) do
+      if it.key == 's' then
+        found_send = true
+        assert(it.mutating == true, 'send_message should be marked mutating')
+      end
+    end
+    assert(found_send, 'action_items should include SQS send_message')
   end)
 end
 
 T['pick_s3_destination switches main sidebar in-place with zero close/reopen flicker'] = function()
   with_stubbed_s3(function()
-    local p = drawer.open()
+    local p = drawer.open('s3')
     vim.wait(500, function()
       return drawer.get_cached('s3::root') ~= nil
     end, 20)
@@ -118,13 +145,12 @@ T['pick_s3_destination switches main sidebar in-place with zero close/reopen fli
     assert(vim.wo[orig_win].winbar:find('MOVE %[hello%.json%]') ~= nil, 'winbar should display MOVE banner')
     assert(vim.api.nvim_win_is_valid(drawer.editing_window()), 'editing_window() must work when input is hidden')
 
-    -- Move cursor to bucket 'demo' (line 2), expand & collapse it, and assert cursor stays on 'demo'
-    p.list:view(2, nil, true)
+    -- Move cursor to bucket 'demo' (line 1 in S3 view), exit pick mode, expand & collapse
+    p.list:view(1, nil, true)
     eq(p:current().node.id, 's3::bucket::demo')
-    p:action('aws_toggle') -- expand demo (or pick_l in pick mode; exit pick mode first)
     p:action('aws_close_or_cancel') -- exit pick mode back to browse
     vim.wait(100, function() return false end, 20)
-    p.list:view(2, nil, true)
+    p.list:view(1, nil, true)
     p:action('aws_toggle') -- expand demo
     vim.wait(200, function() return drawer.get_cached('s3::bucket::demo') ~= nil end, 20)
     vim.wait(100, function() return false end, 20)

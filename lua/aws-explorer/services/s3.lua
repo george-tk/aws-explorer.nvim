@@ -8,6 +8,14 @@ local inline_input = require('aws-explorer.ui.inline_input')
 local M = {
   id = 's3',
   name = 'S3',
+  keymaps = {
+    { key = 'n', desc = 'Rename object/folder inline', fn = 'rename', mutating = true },
+    { key = 'A', desc = 'Create new file inline & edit', fn = 'create_file', mutating = true },
+    { key = 'u', desc = 'Upload local file/folder', fn = 'upload', mutating = true },
+    { key = 'd', desc = 'Download to local folder', fn = 'download' },
+    { key = 'm', desc = 'Move (S3 pick-mode)', fn = 'move', mutating = true },
+    { key = 'c', desc = 'Copy (S3 pick-mode)', fn = 'copy', mutating = true },
+  },
 }
 
 local function notify(msg, level)

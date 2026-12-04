@@ -16,6 +16,14 @@ M.glyphs = {
   folder_closed = '',
   folder_open = '',
   file = '󰈔',
+  sqs = '󰞯',
+  queue = '󰉋',
+  queue_fifo = '󰒠',
+  queue_dlq = '󱚝',
+  metrics = '󰄨',
+  messages = '󰍡',
+  history = '󰋚',
+  pin = '󰐃',
 }
 
 local ext_icons = {

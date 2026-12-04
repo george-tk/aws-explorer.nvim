@@ -7,6 +7,7 @@ local M = {}
 ---@return integer buf
 function M.show(title, lines, opts)
   opts = opts or {}
+  local prev_win = vim.api.nvim_get_current_win()
   local buf = vim.api.nvim_create_buf(false, true)
   vim.bo[buf].buftype = 'nofile'
   vim.bo[buf].bufhidden = 'wipe'
@@ -38,6 +39,7 @@ function M.show(title, lines, opts)
     border = 'rounded',
     title = ' ' .. title .. ' ',
     title_pos = 'center',
+    zindex = opts.zindex or 200,
   })
   vim.wo[win].wrap = true
   vim.wo[win].cursorline = true
@@ -46,10 +48,14 @@ function M.show(title, lines, opts)
     if vim.api.nvim_win_is_valid(win) then
       vim.api.nvim_win_close(win, true)
     end
+    if prev_win and vim.api.nvim_win_is_valid(prev_win) then
+      vim.api.nvim_set_current_win(prev_win)
+    end
   end
 
-  vim.keymap.set('n', 'q', close, { buffer = buf, silent = true, nowait = true })
-  vim.keymap.set('n', '<Esc>', close, { buffer = buf, silent = true, nowait = true })
+  for _, k in ipairs({ 'q', '<Esc>', 'K', 'h', '<M-h>' }) do
+    vim.keymap.set('n', k, close, { buffer = buf, silent = true, nowait = true })
+  end
   return win, buf
 end
 

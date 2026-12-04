@@ -17,7 +17,9 @@ local M = {}
 ---@field profiles table<string, AwsExplorerProfilePreset>
 ---@field sso { auto_login: boolean, default_region: string }
 ---@field ui { drawer: { position: 'left'|'right', width: integer } }
+---@field services string[]
 ---@field s3 { page_size: integer, download_dir?: string, max_edit_bytes: integer }
+---@field sqs { max_messages: integer, wait_time_seconds: integer, history_limit: integer }
 
 M.defaults = {
   aws_bin = 'aws',
@@ -27,6 +29,7 @@ M.defaults = {
   timeout_ms = 30000,
   persist_state = true,
   profiles = {},
+  services = { 's3', 'sqs' },
   sso = {
     auto_login = true,
     default_region = 'eu-west-2',
@@ -41,6 +44,11 @@ M.defaults = {
     page_size = 100,
     download_dir = nil,
     max_edit_bytes = 5 * 1024 * 1024,
+  },
+  sqs = {
+    max_messages = 10,
+    wait_time_seconds = 1,
+    history_limit = 25,
   },
 }
 
