@@ -1,0 +1,148 @@
+*aws-explorer.txt*  Interactive AWS Explorer for Neovim
+
+==============================================================================
+CONTENTS                                               *aws-explorer-contents*
+
+  1. Introduction ................................. |aws-explorer|
+  2. Requirements ................................. |aws-explorer-requirements|
+  3. Setup & Configuration ........................ |aws-explorer-setup|
+  4. Commands ..................................... |aws-explorer-commands|
+  5. Keymaps ...................................... |aws-explorer-keymaps|
+  6. AWS SSO & Ephemeral Sessions ................. |aws-explorer-sso|
+  7. Statusline API ............................... |aws-explorer-statusline|
+
+==============================================================================
+1. INTRODUCTION                                                 *aws-explorer*
+
+`aws-explorer.nvim` provides a docked right-side AWS Explorer built on
+`folke/snacks.nvim` and AWS CLI v2. It supports AWS IAM Identity Center (SSO)
+portals with ephemeral STS role sessions (`aws sso get-role-credentials`),
+local emulators such as Floci, and full S3 browsing, preview, live `s3://`
+buffer editing, and CRUD operations.
+
+==============================================================================
+2. REQUIREMENTS                                    *aws-explorer-requirements*
+
+- Neovim >= 0.10 (`vim.system` support)
+- AWS CLI v2 (`aws` in `PATH` or `~/.local/bin/aws`)
+- `folke/snacks.nvim` (`Snacks.picker`, `Snacks.terminal`)
+
+Run `:checkhealth aws-explorer` or `:AwsExplorer health` to verify setup.
+
+==============================================================================
+3. SETUP & CONFIGURATION                                  *aws-explorer-setup*
+
+Call `require('aws-explorer').setup(opts)` with optional overrides: >lua
+
+  require('aws-explorer').setup({
+    aws_bin = 'aws',
+    profile = nil,
+    region = nil,
+    endpoint_url = nil,
+    timeout_ms = 30000,
+    persist_state = true,
+    sso = {
+      auto_login = true,
+      default_region = 'eu-west-2',
+    },
+    ui = {
+      drawer = {
+        position = 'right', -- 'left' | 'right'
+        width = 38,
+      },
+    },
+    s3 = {
+      page_size = 100,
+      download_dir = nil,
+      max_edit_bytes = 5 * 1024 * 1024,
+    },
+    profiles = {
+      floci = {
+        endpoint_url = 'http://localhost:4566',
+        region = 'us-east-1',
+        env = {
+          AWS_ACCESS_KEY_ID = 'test',
+          AWS_SECRET_ACCESS_KEY = 'test',
+        },
+      },
+    },
+  })
+<
+
+==============================================================================
+4. COMMANDS                                            *aws-explorer-commands*
+
+:AwsExplorer [subcommand]                                       *:AwsExplorer*
+  toggle          Toggle the AWS Explorer sidebar (default)
+  open            Open the sidebar
+  close           Close the sidebar
+  profile [name]  Open Accounts & Roles view, or switch to a named profile
+  region [name]   Switch AWS region
+  login           Force `aws sso login` for the active portal/profile
+  whoami          Show active Account, Role, ARN, and token/credential expiry
+  sso add         Launch the Add SSO Portal wizard
+  status          Notify active target, region, and endpoint
+  health          Run `:checkhealth aws-explorer`
+
+==============================================================================
+5. KEYMAPS                                              *aws-explorer-keymaps*
+
+Main Explorer:
+  `l` / `<M-l>` / `<CR>` / `o`   Expand/collapse container, or preview S3 object
+  `h` / `<M-h>`                  Collapse node, or jump to parent
+  `p`                            Read-only preview of S3 object
+  `e`                            Edit S3 object in `s3://` buffer (`:w` uploads)
+  `n`                            Rename object/folder inline in tree
+  `K`                            Floating metadata details popup
+  `a`                            Create bucket (on S3 root) or folder inline
+  `A`                            Create new file inline & open in `s3://` buffer
+  `u`                            Upload local file/folder (`Snacks.explorer`)
+  `d`                            Download object/folder/bucket (`Snacks.explorer`)
+  `D`                            Delete object, prefix, or bucket (confirmed)
+  `m` / `c`                      Move or Copy via in-place S3 pick mode
+  `y` / `Y`                      Yank `s3://` URI / Yank ARN
+  `/` / `i`                      Context-scoped fuzzy tree search
+  `r` / `R`                      Refresh current node / Refresh all
+  `P` / `G`                      Accounts & Roles view / Switch region
+  `W` / `L`                      Whoami identity popup / Force SSO login
+  `?` / `q`                      Help popup / Close explorer
+
+Accounts & Roles View (`P`):
+  `l` / `<M-l>`                  Expand portal/account, or activate role/profile
+  `h` / `<M-h>`                  Collapse or jump to parent
+  `K`                            Inspect Account, Role, Portal, or Profile
+  `n`                            Rename SSO Portal display alias
+  `M`                            Toggle read-only lock on role/profile
+  `s`                            Toggle account sort (A-Z <-> Recently Used)
+  `a`                            Add SSO Portal wizard
+  `L`                            Force `aws sso login`
+  `q` / `<Esc>`                  Return to AWS Explorer
+
+Inline Tree Input:
+  `<M-l>`                        Confirm name (`<CR>` disabled)
+  `<Esc>`                        Cancel
+
+==============================================================================
+6. AWS SSO & EPHEMERAL SESSIONS                             *aws-explorer-sso*
+
+SSO portals are stored in `~/.aws/config` as `[sso-session <name>]` blocks
+(deduplicated by `sso_start_url`). Selecting any `(Account, Role)` calls
+`aws sso get-role-credentials` to mint temporary STS credentials in memory
+and injects them via environment variables without writing `[profile ...]`
+entries to `~/.aws/config`.
+
+Only non-secret selection metadata (portal, account, role, region, read-only
+locks, portal aliases, and sort preference) is persisted in:
+  `stdpath('state') .. '/aws-explorer-state.json'`
+
+==============================================================================
+7. STATUSLINE API                                    *aws-explorer-statusline*
+
+For optional `lualine` / statusline integration: >lua
+
+  local sl = require('aws-explorer.statusline')
+  sl.status()    -- { kind, profile, display_name, region, role, account_id, ... }
+  sl.component() -- formatted string for statuslines
+<
+
+vim:tw=78:ts=8:ft=help:norl:

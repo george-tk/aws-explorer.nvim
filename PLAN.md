@@ -129,7 +129,8 @@ require('aws-explorer').setup({
 - [x] Statusline helper (`require('aws-explorer.statusline').component()`) for `lualine`.
 - [x] Resolve & cache IAM role / account identity (`aws sts get-caller-identity`) per profile for multi-profile clarity (`W` whoami popup / statusline).
 - [x] Smooth `aws sso login` flow when a profile's SSO token expires (floating `Snacks.terminal`, concurrent deduplication, auto-retry) + in-place `P` Profiles/SSO Accounts/Roles switcher + local Floci profile wizard.
-- [ ] Polish `README.md`, vimdoc (`doc/aws-explorer.txt`), and merge `dev` -> `main` for `v0.1.0`.
+- [x] Polish `README.md` and add vimdoc (`doc/aws-explorer.txt`).
+- [ ] Merge `dev` -> `main` for `v0.1.0` when ready.
 
 ### Phase 5: Future AWS Services (Pluggable Snacks Tree Providers)
 Each service plugs into `services/init.lua` and automatically inherits fuzzy search, right-docked Snacks sidebar, `<M-h/j/k/l>`, inline input, and `K` inspection:
