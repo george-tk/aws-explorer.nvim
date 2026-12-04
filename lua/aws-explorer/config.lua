@@ -13,7 +13,9 @@ local M = {}
 ---@field region? string
 ---@field endpoint_url? string
 ---@field timeout_ms integer
+---@field persist_state boolean
 ---@field profiles table<string, AwsExplorerProfilePreset>
+---@field sso { auto_login: boolean, default_region: string }
 ---@field ui { drawer: { position: 'left'|'right', width: integer } }
 ---@field s3 { page_size: integer, download_dir?: string, max_edit_bytes: integer }
 
@@ -23,7 +25,12 @@ M.defaults = {
   region = nil,
   endpoint_url = nil,
   timeout_ms = 30000,
+  persist_state = true,
   profiles = {},
+  sso = {
+    auto_login = true,
+    default_region = 'eu-west-2',
+  },
   ui = {
     drawer = {
       position = 'right',

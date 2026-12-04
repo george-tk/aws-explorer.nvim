@@ -126,9 +126,9 @@ require('aws-explorer').setup({
 
 ### Phase 4: Personal Neovim Config Integration & Polish
 - [x] Wire `aws_explorer` into `~/.config/nvim/lua/utils/layout.lua` (`RightPanel` mutual exclusivity alongside `Snacks Explorer`, `sqmeow`, `OpenCode`, etc.).
-- [ ] Statusline helper (`require('aws-explorer.statusline').component()`) for `lualine`.
-- [ ] Resolve & cache IAM role / account identity (`aws sts get-caller-identity`) per profile for multi-profile clarity (winbar/statusline/whoami popup).
-- [ ] Smooth `aws sso login` flow when a profile's SSO token expires.
+- [x] Statusline helper (`require('aws-explorer.statusline').component()`) for `lualine`.
+- [x] Resolve & cache IAM role / account identity (`aws sts get-caller-identity`) per profile for multi-profile clarity (`W` whoami popup / statusline).
+- [x] Smooth `aws sso login` flow when a profile's SSO token expires (floating `Snacks.terminal`, concurrent deduplication, auto-retry) + in-place `P` Profiles/SSO Accounts/Roles switcher + local Floci profile wizard.
 - [ ] Polish `README.md`, vimdoc (`doc/aws-explorer.txt`), and merge `dev` -> `main` for `v0.1.0`.
 
 ### Phase 5: Future AWS Services (Pluggable Snacks Tree Providers)
@@ -139,6 +139,13 @@ Each service plugs into `services/init.lua` and automatically inherits fuzzy sea
 4. **SQS**: Queues with message counts, peek/send/purge messages.
 5. **Lambda**: Functions -> config/env inspection, invoke with JSON payload buffer, upload ZIP via docked `Snacks.explorer`.
 6. **EC2 / ECS**: Running instances/services, copy IPs, launch SSM Session Manager terminal.
+
+### Backlog / Tech Debt
+- [ ] **Favorites / Pinning (`f` in `P`)**: Pin frequently used accounts/roles to the top of the `P` switcher (persisted in `stdpath('state')`).
+- [ ] **Environment Color Coding**: Auto-tint winbar red/amber for `prod` accounts (excluding `nonprod`/`preprod`) with optional auto read-only lock (`󰌾`).
+- [ ] **Export Active Ephemeral Role to Terminal (`:AwsExplorer env`)**: Copy `export AWS_ACCESS_KEY_ID=...` / inject into bottom terminal so CLI & Terraform share the active ephemeral role (full `granted` replacement).
+- [ ] **SSO Pagination (`nextToken`)**: Loop `aws sso list-accounts` and `list-account-roles` when an org has >100 accounts.
+- [ ] **Deep Search Pagination**: Optional background pagination beyond 1,000 keys per bucket in `s3.fetch_search_index`.
 
 ---
 

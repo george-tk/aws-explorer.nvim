@@ -497,7 +497,8 @@ local function detect_filetype(buf, filename)
 end
 
 local function upload_buffer(buf, bucket, key, drawer)
-  if state.context().read_only then
+  local ctx = state.context()
+  if ctx.read_only then
     notify('Profile is read-only; upload blocked', vim.log.levels.WARN)
     return
   end
@@ -505,26 +506,48 @@ local function upload_buffer(buf, bucket, key, drawer)
   local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   local payload = table.concat(lines, '\n') .. '\n'
   local uri = 's3://' .. bucket .. '/' .. key
-  local cmd, env = cli.build_cmd({ 's3', 'cp', '-', uri }, { raw = true })
 
-  notify('Uploading ' .. uri .. ' ...')
-  vim.system(cmd, { text = false, stdin = payload, env = env, timeout = config.get().timeout_ms or 30000 }, function(res)
-    vim.schedule(function()
-      if res.code ~= 0 then
-        notify(cli.classify_error(res.stderr, res.code).message, vim.log.levels.ERROR)
+  local function do_upload(extra_env)
+    local cmd, env = cli.build_cmd({ 's3', 'cp', '-', uri }, { raw = true, env = extra_env })
+    notify('Uploading ' .. uri .. ' ...')
+    vim.system(cmd, { text = false, stdin = payload, env = env, timeout = config.get().timeout_ms or 30000 }, function(res)
+      vim.schedule(function()
+        if res.code ~= 0 then
+          notify(cli.classify_error(res.stderr, res.code).message, vim.log.levels.ERROR)
+          return
+        end
+        if vim.api.nvim_buf_is_valid(buf) then
+          vim.bo[buf].modified = false
+        end
+        notify('Uploaded ' .. uri)
+        if drawer and drawer.is_open and drawer.is_open() then
+          local prefix = key:match('^(.*/)') or ''
+          local parent_id = prefix ~= '' and ('s3::prefix::' .. bucket .. '/' .. prefix) or ('s3::bucket::' .. bucket)
+          drawer.invalidate(parent_id)
+        end
+      end)
+    end)
+  end
+
+  if ctx.kind == 'sso_role' and ctx.sso_session and ctx.sso_account_id and ctx.sso_role_name then
+    local aws_config = require('aws-explorer.aws_config')
+    local sso = require('aws-explorer.sso')
+    local sess = aws_config.load().sso_sessions[ctx.sso_session]
+    if not sess then
+      notify(('SSO session `%s` not found'):format(ctx.sso_session), vim.log.levels.ERROR)
+      return
+    end
+    sso.get_role_credentials(sess, ctx.sso_account_id, ctx.sso_role_name, function(err_msg, role_env)
+      if err_msg or not role_env then
+        notify(err_msg or 'Failed to get temporary SSO role credentials', vim.log.levels.ERROR)
         return
       end
-      if vim.api.nvim_buf_is_valid(buf) then
-        vim.bo[buf].modified = false
-      end
-      notify('Uploaded ' .. uri)
-      if drawer and drawer.is_open and drawer.is_open() then
-        local prefix = key:match('^(.*/)') or ''
-        local parent_id = prefix ~= '' and ('s3::prefix::' .. bucket .. '/' .. prefix) or ('s3::bucket::' .. bucket)
-        drawer.invalidate(parent_id)
-      end
+      do_upload(role_env)
     end)
-  end)
+    return
+  end
+
+  do_upload(nil)
 end
 
 function M.preview(node, drawer)

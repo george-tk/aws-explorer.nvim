@@ -64,6 +64,15 @@ local function register_commands()
         return
       end
       drawer.actions.switch_region()
+    elseif sub == 'login' then
+      drawer.actions.sso_login()
+    elseif sub == 'whoami' then
+      drawer.actions.whoami()
+    elseif sub == 'sso' and opts.fargs[2] == 'add' then
+      local p = drawer.open()
+      require('aws-explorer.ui.profiles').add_sso_wizard(drawer.list_win(p), function()
+        drawer.actions.refresh_all(p)
+      end)
     else
       vim.notify('Unknown subcommand: ' .. sub, vim.log.levels.WARN, { title = 'AWS Explorer' })
     end
@@ -72,10 +81,13 @@ local function register_commands()
     complete = function(_, line)
       local parts = vim.split(line, '%s+', { trimempty = true })
       if #parts <= 2 then
-        return { 'toggle', 'open', 'close', 'profile', 'region', 'status', 'health' }
+        return { 'toggle', 'open', 'close', 'profile', 'region', 'login', 'whoami', 'sso', 'status', 'health' }
       end
       if parts[2] == 'profile' then
         return cli.list_profiles()
+      end
+      if parts[2] == 'sso' then
+        return { 'add' }
       end
       return {}
     end,

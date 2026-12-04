@@ -4,6 +4,10 @@ local cli = require('aws-explorer.cli')
 local icons = require('aws-explorer.ui.icons')
 local popup = require('aws-explorer.ui.popup')
 local inline_input = require('aws-explorer.ui.inline_input')
+local profiles_ui = require('aws-explorer.ui.profiles')
+local identity = require('aws-explorer.identity')
+local sso = require('aws-explorer.sso')
+local aws_config = require('aws-explorer.aws_config')
 local services = require('aws-explorer.services')
 
 local M = {}
@@ -24,6 +28,7 @@ local COMMON_REGIONS = {
 local main_picker = nil
 local active_picker = nil
 local pick_session = nil
+local profile_mode = false
 local expanded = {}
 local cache = {}
 local loading = {}
@@ -128,12 +133,18 @@ local function build_winbar(override_title)
   elseif ctx.read_only then
     badge = ' %#AwsExplorerReadOnlyBadge#󰌾%*'
   end
-  local prof = (ctx.profile or 'default'):gsub('%%', '%%%%')
-  local region = (ctx.region or 'unset'):gsub('%%', '%%%%')
-  return ('%%#AwsExplorerWinbar# %s %s %%=%%#AwsExplorerMeta#%s%%*%s '):format(
+  local raw_name = ctx.display_name or ctx.profile or 'default'
+  local region = ctx.region or 'unset'
+  local max_left = math.max(10, (config.get().ui.drawer.width or 38) - #region - 7)
+  if #raw_name > max_left then
+    raw_name = '…' .. raw_name:sub(-(max_left - 1))
+  end
+  local prof = raw_name:gsub('%%', '%%%%')
+  local safe_region = region:gsub('%%', '%%%%')
+  return ('%%#AwsExplorerWinbar# %s %s %%<%%=%%#AwsExplorerMeta#%s%%*%s '):format(
     icons.glyphs.aws,
     prof,
-    region,
+    safe_region,
     badge
   )
 end
@@ -187,7 +198,7 @@ local function open_search(picker, override_title)
   if not picker_alive(picker) then
     return
   end
-  local is_main = (picker == main_picker)
+  local is_main = (picker == main_picker) and not profile_mode
   if is_main then
     services.load_defaults()
     local s3 = services.get('s3')
@@ -217,7 +228,10 @@ local function open_search(picker, override_title)
   end
   vim.schedule(function()
     if picker_alive(picker) then
-      set_list_winbar(picker, override_title or (pick_session and pick_session.title or nil))
+      local title = override_title
+        or (profile_mode and 'PROFILES')
+        or (pick_session and pick_session.title or nil)
+      set_list_winbar(picker, title)
       vim.cmd('startinsert!')
     end
   end)
@@ -228,7 +242,7 @@ local function close_search(picker, override_title)
     return
   end
   pcall(vim.cmd, 'stopinsert')
-  local is_main = (picker == main_picker)
+  local is_main = (picker == main_picker) and not profile_mode
   if is_main then
     search_mode = false
   end
@@ -246,7 +260,10 @@ local function close_search(picker, override_title)
   picker:focus('list')
   vim.schedule(function()
     if picker_alive(picker) then
-      set_list_winbar(picker, override_title or (pick_session and pick_session.title or nil))
+      local title = override_title
+        or (profile_mode and 'PROFILES')
+        or (pick_session and pick_session.title or nil)
+      set_list_winbar(picker, title)
     end
   end)
 end
@@ -288,12 +305,13 @@ local function apply_picker_chrome(picker)
   if not picker_alive(picker) then
     return
   end
-  local title = pick_session and pick_session.title or build_title()
+  local override = profile_mode and 'PROFILES' or (pick_session and pick_session.title or nil)
+  local title = override or build_title()
   pcall(function()
     picker.title = title
     picker:update_titles()
   end)
-  set_list_winbar(picker, pick_session and pick_session.title or nil)
+  set_list_winbar(picker, override)
 end
 
 local function exit_pick_mode(picker)
@@ -588,7 +606,7 @@ local function format_tree_item(item)
   end
 
   if node.expandable then
-    local is_open = expanded[node.id] or item.search_open
+    local is_open = expanded[node.id] or profiles_ui.is_expanded(node.id) or item.search_open
     local chev = (is_open and icons.glyphs.expanded or icons.glyphs.collapsed) .. ' '
     table.insert(ret, { chev, 'AwsExplorerChevron' })
   else
@@ -635,6 +653,14 @@ local function collapse_or_parent(picker)
   if not node then
     return
   end
+  if profile_mode then
+    if node.expandable and profiles_ui.collapse(node.id) then
+      refresh_picker_view(picker, node.id)
+    else
+      jump_to_parent(picker)
+    end
+    return
+  end
   if node.expandable and expanded[node.id] then
     expanded[node.id] = nil
     refresh_picker_view(picker, node.id)
@@ -672,18 +698,84 @@ function M.actions.refresh_all(picker)
 end
 
 function M.actions.switch_profile(picker)
-  local profiles = cli.list_profiles()
-  if #profiles == 0 then
-    vim.notify('No AWS profiles or presets found', vim.log.levels.WARN, { title = 'AWS Explorer' })
+  local p = picker or main_picker
+  if not picker_alive(p) then
+    p = M.open()
+  end
+  if not picker_alive(p) then
     return
   end
-  vim.ui.select(profiles, { prompt = 'Select AWS Profile / Preset' }, function(choice)
-    if not choice then
+  profile_mode = not profile_mode
+  pick_session = nil
+  search_mode = false
+  apply_picker_chrome(p)
+  if profile_mode then
+    profiles_ui.on_open(function(fid)
+      refresh_picker_view(p, fid)
+    end)
+  end
+  refresh_picker_view(p)
+end
+
+function M.actions.whoami()
+  local ctx = state.context()
+  identity.get(function(err, info)
+    if err then
+      vim.notify(err.message or tostring(err), vim.log.levels.ERROR, { title = 'AWS Explorer' })
       return
     end
-    state.set_profile(choice)
-    M.actions.refresh_all(picker)
-    vim.notify('Switched AWS profile to ' .. choice, vim.log.levels.INFO, { title = 'AWS Explorer' })
+    local lines = {
+      'Target:      ' .. tostring(ctx.display_name or ctx.profile or 'default'),
+      'Region:      ' .. tostring(ctx.region or 'unset'),
+      'Read-Only:   ' .. (ctx.read_only and 'yes (󰌾)' or 'no'),
+    }
+    if ctx.is_local then
+      table.insert(lines, 'Mode:        Local (' .. tostring(ctx.endpoint_url) .. ')')
+    else
+      if ctx.sso_account_name then
+        table.insert(lines, 'Account:     ' .. ctx.sso_account_name)
+      end
+      table.insert(lines, 'Account ID:  ' .. tostring((info and info.account_id) or ctx.sso_account_id or 'unknown'))
+      table.insert(lines, 'Role:        ' .. tostring((info and info.role) or ctx.sso_role_name or 'unknown'))
+      if info and info.arn then
+        table.insert(lines, 'ARN:         ' .. info.arn)
+      end
+      if ctx.sso_session then
+        local disk = aws_config.load()
+        local sess = disk.sso_sessions[ctx.sso_session]
+        local tok = sess and sso.find_cached_token(sess.sso_start_url) or nil
+        table.insert(lines, 'SSO Portal:  ' .. ctx.sso_session)
+        table.insert(lines, 'Portal Tok:  ' .. (tok and sso.format_remaining(tok.remaining_secs) or 'expired / not logged in'))
+        if ctx.kind == 'sso_role' and ctx.sso_account_id and ctx.sso_role_name then
+          local rc = sso.peek_role_credentials(ctx.sso_session, ctx.sso_account_id, ctx.sso_role_name)
+          table.insert(lines, 'Role Creds:  ' .. (rc and sso.format_remaining(rc.remaining_secs) or 'will refresh on demand'))
+        end
+      end
+    end
+    popup.show('AWS Identity (Whoami)', lines)
+  end, { force = true })
+end
+
+function M.actions.sso_login(picker)
+  local p = picker or main_picker
+  if profile_mode and picker_alive(p) then
+    local item = p:current()
+    profiles_ui.force_login(item and item.node, function(fid)
+      refresh_picker_view(p, fid)
+    end)
+    return
+  end
+  local ctx = state.context()
+  if ctx.is_local then
+    vim.notify('Local profile does not require SSO login', vim.log.levels.INFO, { title = 'AWS Explorer' })
+    return
+  end
+  sso.login({ profile = ctx.aws_profile, session = ctx.sso_session }, function(ok, err)
+    if not ok then
+      vim.notify(err or 'SSO login failed', vim.log.levels.ERROR, { title = 'AWS Explorer' })
+      return
+    end
+    M.actions.refresh_all(p)
   end)
 end
 
@@ -726,7 +818,9 @@ function M.actions.help()
     ' y / Y                  Yank s3:// URI / Yank ARN',
     ' / / i                  Fuzzy search loaded tree',
     ' r / R                  Refresh current node / Refresh all',
-    ' P / G                  Switch AWS profile / Switch region',
+    ' P / G                  Profiles & SSO Accounts / Switch region',
+    ' W / L                  Whoami identity popup / Force SSO login',
+    ' M / s                  Toggle read-only lock / Toggle A-Z vs Recent sort (in P)',
     ' ? / q                  Show help / Close explorer',
   })
 end
@@ -755,6 +849,35 @@ function M.open()
   end
 
   local function toggle_or_open(picker, from_cr)
+    if profile_mode then
+      local item = picker:current()
+      profiles_ui.handle_select(item and item.node, {
+        list_win = M.list_win(picker),
+        refresh = function(fid)
+          refresh_picker_view(picker, fid)
+        end,
+        activate_profile = function(profile_name)
+          profile_mode = false
+          state.set_profile(profile_name)
+          identity.invalidate()
+          M.actions.refresh_all(picker)
+          vim.notify('Switched AWS target to ' .. profile_name, vim.log.levels.INFO, { title = 'AWS Explorer' })
+        end,
+        activate_sso_role = function(opts)
+          profile_mode = false
+          state.set_sso_role(opts)
+          identity.invalidate()
+          M.actions.refresh_all(picker)
+          vim.notify(
+            ('Connected to %s · %s'):format(opts.account_name or opts.account_id, opts.role_name),
+            vim.log.levels.INFO,
+            { title = 'AWS Explorer' }
+          )
+        end,
+      })
+      return
+    end
+
     if pick_session then
       if from_cr then
         return
@@ -853,6 +976,9 @@ function M.open()
     source = 'aws_explorer',
     title = build_title(),
     finder = function()
+      if profile_mode then
+        return profiles_ui.build_items()
+      end
       if search_mode and search_index then
         return search_index
       end
@@ -881,6 +1007,7 @@ function M.open()
       if main_picker == picker then
         main_picker = nil
         pick_session = nil
+        profile_mode = false
       end
       if active_picker == picker then
         active_picker = nil
@@ -900,6 +1027,12 @@ function M.open()
         toggle_or_open(picker, true)
       end,
       aws_close_or_cancel = function(picker)
+        if profile_mode then
+          profile_mode = false
+          apply_picker_chrome(picker)
+          refresh_picker_view(picker)
+          return
+        end
         if pick_session then
           exit_pick_mode(picker)
           return
@@ -909,9 +1042,42 @@ function M.open()
       aws_collapse = collapse_or_parent,
       aws_preview = dispatch_service('preview'),
       aws_edit = dispatch_service('edit'),
-      aws_rename = dispatch_service('rename'),
-      aws_inspect = dispatch_service('inspect'),
+      aws_rename = function(picker)
+        if profile_mode then
+          local item = picker:current()
+          profiles_ui.rename_portal(item and item.node, M.list_win(picker), function(fid)
+            refresh_picker_view(picker, fid)
+          end)
+          return
+        end
+        dispatch_service('rename')(picker)
+      end,
+      aws_inspect = function(picker)
+        if profile_mode then
+          local item = picker:current()
+          profiles_ui.inspect(item and item.node)
+          return
+        end
+        dispatch_service('inspect')(picker)
+      end,
+      aws_toggle_sort = function(picker)
+        if profile_mode then
+          local mode = state.toggle_account_sort()
+          vim.notify(
+            'Account sort: ' .. (mode == 'recent' and 'Recently Used' or 'Alphabetical (A-Z)'),
+            vim.log.levels.INFO,
+            { title = 'AWS Explorer' }
+          )
+          refresh_picker_view(picker)
+        end
+      end,
       aws_create = function(picker)
+        if profile_mode then
+          profiles_ui.add_sso_wizard(M.list_win(picker), function()
+            refresh_picker_view(picker)
+          end)
+          return
+        end
         if pick_session and pick_session.on_create then
           local item = picker:current()
           if item and item.node then
@@ -920,6 +1086,27 @@ function M.open()
           return
         end
         dispatch_service('create')(picker)
+      end,
+      aws_toggle_ro = function(picker)
+        if profile_mode then
+          local item = picker:current()
+          local node = item and item.node
+          if node and (node.kind == 'profile' or node.kind == 'sso_role') and node.target_key then
+            local ro = state.toggle_read_only(node.target_key)
+            vim.notify(
+              ('%s is now %s'):format(node.name, ro and 'read-only (󰌾)' or 'writable'),
+              vim.log.levels.INFO,
+              { title = 'AWS Explorer' }
+            )
+            refresh_picker_view(picker, node.id)
+          end
+        end
+      end,
+      aws_whoami = function()
+        M.actions.whoami()
+      end,
+      aws_login = function(picker)
+        M.actions.sso_login(picker)
       end,
       aws_create_file = dispatch_service('create_file'),
       aws_upload = dispatch_service('upload'),
@@ -986,6 +1173,10 @@ function M.open()
           ['R'] = 'aws_refresh_all',
           ['P'] = 'aws_profile',
           ['G'] = 'aws_region',
+          ['W'] = 'aws_whoami',
+          ['L'] = 'aws_login',
+          ['M'] = 'aws_toggle_ro',
+          ['s'] = 'aws_toggle_sort',
           ['?'] = 'aws_help',
           ['q'] = 'aws_close_or_cancel',
           ['<Esc>'] = 'aws_close_or_cancel',
@@ -1212,6 +1403,8 @@ function M.reset()
   end
   active_picker = nil
   pick_session = nil
+  profile_mode = false
+  profiles_ui.reset()
   expanded = {}
   cache = {}
   loading = {}

@@ -76,6 +76,8 @@ function M.classify_error(stderr, code)
   if
     lower:find('token has expired', 1, true)
     or lower:find('error when retrieving token from sso', 1, true)
+    or lower:find('error loading sso token', 1, true)
+    or lower:find('sso session associated with this profile has expired', 1, true)
     or lower:find('expiredtoken', 1, true)
   then
     return {
@@ -114,8 +116,8 @@ end
 
 ---@param args string[]
 ---@param opts? table
----@param cb fun(err: table|nil, data: any, result: vim.SystemCompleted)
----@return vim.SystemObj
+---@param cb fun(err: table|nil, data: any, result: vim.SystemCompleted|nil)
+---@return vim.SystemObj|nil
 function M.run(args, opts, cb)
   if type(opts) == 'function' then
     cb = opts
@@ -123,76 +125,111 @@ function M.run(args, opts, cb)
   end
   opts = opts or {}
 
-  local cmd, env = M.build_cmd(args, opts)
-  local timeout = opts.timeout_ms or config.get().timeout_ms or 30000
+  local ctx = state.context()
 
-  return vim.system(cmd, { text = true, env = env, timeout = timeout }, function(res)
-    vim.schedule(function()
-      if res.code ~= 0 then
-        cb(M.classify_error(res.stderr, res.code), nil, res)
-        return
-      end
+  local function exec_with_env(extra_env)
+    local run_opts = extra_env
+        and vim.tbl_extend('force', {}, opts, {
+          env = vim.tbl_extend('force', {}, opts.env or {}, extra_env),
+        })
+      or opts
 
-      if opts.raw then
-        cb(nil, res.stdout or '', res)
-        return
-      end
+    local cmd, env = M.build_cmd(args, run_opts)
+    local timeout = run_opts.timeout_ms or config.get().timeout_ms or 30000
 
-      local stdout = vim.trim(res.stdout or '')
-      if stdout == '' then
-        cb(nil, {}, res)
-        return
-      end
-
-      local ok, decoded = pcall(vim.json.decode, stdout)
-      if not ok then
-        cb({
-          kind = 'json_decode',
-          message = 'Failed to parse AWS CLI JSON output: ' .. tostring(decoded),
-          raw = stdout,
-          code = res.code,
-        }, nil, res)
-        return
-      end
-
-      cb(nil, decoded, res)
-    end)
-  end)
-end
-
----@param path string
----@param is_config boolean
----@param out table<string, boolean>
-local function parse_ini_profiles(path, is_config, out)
-  if vim.fn.filereadable(path) ~= 1 then
-    return
-  end
-  for _, line in ipairs(vim.fn.readfile(path)) do
-    local section = line:match('^%s*%[(.-)%]%s*$')
-    if section then
-      if is_config then
-        local name = section:match('^profile%s+(.+)$') or (section == 'default' and 'default' or nil)
-        if name then
-          out[vim.trim(name)] = true
+    return vim.system(cmd, { text = true, env = env, timeout = timeout }, function(res)
+      vim.schedule(function()
+        if res.code ~= 0 then
+          local err = M.classify_error(res.stderr, res.code)
+          if err.kind == 'sso_expired' and not run_opts._retried and not run_opts.no_auto_login and not ctx.is_local then
+            local sso = require('aws-explorer.sso')
+            if ctx.kind == 'sso_role' and ctx.sso_session then
+              sso.invalidate_role_credentials(ctx.sso_session, ctx.sso_account_id, ctx.sso_role_name)
+              M.run(args, vim.tbl_extend('force', {}, opts, { _retried = true }), cb)
+              return
+            elseif ctx.aws_profile or ctx.sso_session then
+              sso.ensure_login({ profile = ctx.aws_profile, session = ctx.sso_session }, function(ok)
+                if not ok then
+                  cb(err, nil, res)
+                  return
+                end
+                M.run(args, vim.tbl_extend('force', {}, opts, { _retried = true }), cb)
+              end)
+              return
+            end
+          end
+          cb(err, nil, res)
+          return
         end
-      else
-        out[vim.trim(section)] = true
-      end
-    end
+
+        if run_opts.raw then
+          cb(nil, res.stdout or '', res)
+          return
+        end
+
+        local stdout = vim.trim(res.stdout or '')
+        if stdout == '' then
+          cb(nil, {}, res)
+          return
+        end
+
+        local ok, decoded = pcall(vim.json.decode, stdout)
+        if not ok then
+          cb({
+            kind = 'json_decode',
+            message = 'Failed to parse AWS CLI JSON output: ' .. tostring(decoded),
+            raw = stdout,
+            code = res.code,
+          }, nil, res)
+          return
+        end
+
+        cb(nil, decoded, res)
+      end)
+    end)
   end
+
+  if ctx.kind == 'sso_role' and not opts.skip_role_creds and ctx.sso_session and ctx.sso_account_id and ctx.sso_role_name then
+    local aws_config = require('aws-explorer.aws_config')
+    local sso = require('aws-explorer.sso')
+    local sess = aws_config.load().sso_sessions[ctx.sso_session]
+    if not sess then
+      cb({
+        kind = 'cli_error',
+        message = ('SSO session `%s` not found in ~/.aws/config'):format(ctx.sso_session),
+        raw = '',
+        code = 1,
+      }, nil, nil)
+      return nil
+    end
+    sso.get_role_credentials(sess, ctx.sso_account_id, ctx.sso_role_name, function(err_msg, role_env)
+      if err_msg or not role_env then
+        cb({
+          kind = 'sso_expired',
+          message = err_msg or 'Failed to obtain temporary SSO role credentials',
+          raw = err_msg or '',
+          code = 1,
+        }, nil, nil)
+        return
+      end
+      exec_with_env(role_env)
+    end)
+    return nil
+  end
+
+  return exec_with_env(nil)
 end
 
 ---@return string[]
 function M.list_profiles()
+  local aws_config = require('aws-explorer.aws_config')
   local seen = {}
   for name in pairs(config.get().profiles or {}) do
     seen[name] = true
   end
-
-  local cfg_path = vim.env.AWS_CONFIG_FILE or vim.fn.expand('~/.aws/config')
-  local cred_path = vim.env.AWS_SHARED_CREDENTIALS_FILE or vim.fn.expand('~/.aws/credentials')
-  parse_ini_profiles(cfg_path, true, seen)
-  parse_ini_profiles(cred_path, false, seen)
+  for name in pairs(aws_config.load().profiles or {}) do
+    seen[name] = true
+  end
 
   local names = vim.tbl_keys(seen)
   table.sort(names)
