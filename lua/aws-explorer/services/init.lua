@@ -9,6 +9,7 @@ local BUILTIN = {
   s3 = 'aws-explorer.services.s3',
   sqs = 'aws-explorer.services.sqs',
   secretsmanager = 'aws-explorer.services.secretsmanager',
+  ec2 = 'aws-explorer.services.ec2',
 }
 
 ---@param service table

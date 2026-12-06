@@ -462,7 +462,119 @@ local function style_preview_win(picker)
   vim.wo[pw.win].cursorline = true
 end
 
-local function sync_preview_nav(picker)
+local sync_preview_nav
+local preview_expanded = false
+
+local function toggle_preview_height(picker)
+  local p = picker or main_picker
+  if not (picker_alive(p) and p.layout) then
+    return
+  end
+  if p.layout:is_hidden('preview') then
+    preview_pref = true
+    p:toggle('preview', { enable = true })
+    tag_panel_buffers(p)
+  end
+  preview_expanded = not preview_expanded
+  local pw = p.layout.wins and p.layout.wins.preview
+  if pw and pw.opts then
+    pw.opts.height = preview_expanded and 0.78 or 0.45
+  end
+  pcall(function()
+    p.layout:update()
+  end)
+  sync_preview_nav(p)
+end
+
+--- Focus the bottom preview pane (auto-showing it if hidden).
+---@param picker? table
+---@return boolean
+function M.focus_preview(picker)
+  local p = picker or main_picker
+  if not (picker_alive(p) and p.layout) then
+    return false
+  end
+  if p.layout:is_hidden('preview') then
+    preview_pref = true
+    apply_panel_width(p)
+    p:toggle('preview', { enable = true })
+    tag_panel_buffers(p)
+    apply_panel_width(p)
+    sync_preview_nav(p)
+    pcall(function()
+      p.preview:show(p, { force = true })
+    end)
+  end
+  local pw = p.preview and p.preview.win
+  if pw and type(pw.win) == 'number' and vim.api.nvim_win_is_valid(pw.win) then
+    vim.api.nvim_set_current_win(pw.win)
+    return true
+  end
+  return false
+end
+
+--- Render arbitrary content directly inside the bottom preview pane (with h/q to restore normal preview).
+---@param picker? table
+---@param title string
+---@param lines string[]
+---@param opts? { ft?: string, wrap?: boolean, focus?: boolean }
+---@return boolean
+function M.show_in_preview(picker, title, lines, opts)
+  opts = opts or {}
+  local p = picker or main_picker
+  if not (picker_alive(p) and p.preview and p.preview.win) then
+    return false
+  end
+  if p.layout and p.layout:is_hidden('preview') then
+    preview_pref = true
+    apply_panel_width(p)
+    p:toggle('preview', { enable = true })
+    tag_panel_buffers(p)
+    apply_panel_width(p)
+    sync_preview_nav(p)
+  end
+  pcall(function()
+    p.preview:reset()
+    p.preview:set_title(title)
+    p.preview:set_lines(lines)
+    if opts.ft and opts.ft ~= '' then
+      p.preview:highlight({ ft = opts.ft })
+    end
+  end)
+  local pw = p.preview.win
+  if pw and type(pw.win) == 'number' and vim.api.nvim_win_is_valid(pw.win) then
+    if opts.wrap ~= nil then
+      pcall(function()
+        vim.wo[pw.win].wrap = opts.wrap
+      end)
+    end
+    if opts.focus ~= false then
+      vim.api.nvim_set_current_win(pw.win)
+    end
+  end
+  local pbuf = pw and pw.buf
+  if pbuf and vim.api.nvim_buf_is_valid(pbuf) then
+    local function restore()
+      pcall(function()
+        p.preview:show(p, { force = true })
+        if p.update_titles then
+          p:update_titles()
+        end
+      end)
+      local lw = p.list and p.list.win
+      if lw and type(lw.win) == 'number' and vim.api.nvim_win_is_valid(lw.win) then
+        vim.api.nvim_set_current_win(lw.win)
+      end
+      sync_preview_nav(p)
+    end
+    vim.keymap.set('n', 'h', restore, { buffer = pbuf, silent = true, nowait = true })
+    vim.keymap.set('n', '<M-h>', restore, { buffer = pbuf, silent = true, nowait = true })
+    vim.keymap.set('n', 'q', restore, { buffer = pbuf, silent = true, nowait = true })
+  end
+  return true
+end
+
+sync_preview_nav = function(picker)
   local p = picker or main_picker
   if not picker_alive(p) then
     return
@@ -504,6 +616,9 @@ local function sync_preview_nav(picker)
     end
     vim.keymap.set('n', 'p', hide_preview, { buffer = pbuf, silent = true, nowait = true, desc = 'Hide Preview' })
     vim.keymap.set('n', 'q', hide_preview, { buffer = pbuf, silent = true, nowait = true, desc = 'Hide Preview' })
+    vim.keymap.set('n', 'Z', function()
+      toggle_preview_height(p)
+    end, { buffer = pbuf, silent = true, nowait = true, desc = 'Toggle Preview Height (45% / 78%)' })
     style_preview_win(p)
   end
 end
@@ -1583,7 +1698,7 @@ function M.help_lines()
       table.insert(labels, ('%d:%s'):format(i, c.label or c.id))
     end
     table.insert(lines, ' 1-' .. tostring(#svc.columns) .. ' / S                Sort columns (' .. table.concat(labels, ', ') .. ')')
-    table.insert(lines, ' z                      Cycle panel width (wide / full / narrow)')
+    table.insert(lines, ' z / Z                  Cycle panel width / Toggle preview height (45% / 78%)')
   end
   vim.list_extend(lines, {
     ' / / i                  Fuzzy search loaded tree',
@@ -1896,6 +2011,9 @@ function M.open(service_id)
         M.actions.palette(picker)
       end,
       aws_collapse = collapse_or_parent,
+      aws_toggle_preview_height = function(picker)
+        toggle_preview_height(picker)
+      end,
       aws_toggle_preview = function(picker)
         if profile_mode or not active_service then
           return
@@ -2010,6 +2128,7 @@ function M.open(service_id)
           ['<M-k>'] = 'list_up',
           ['x'] = 'aws_palette',
           ['p'] = 'aws_toggle_preview',
+          ['Z'] = 'aws_toggle_preview_height',
           ['<C-d>'] = 'preview_scroll_down',
           ['<C-u>'] = 'preview_scroll_up',
           ['e'] = 'aws_edit',

@@ -6,6 +6,7 @@ local popup = require('aws-explorer.ui.popup')
 local inline_input = require('aws-explorer.ui.inline_input')
 local buffer_editor = require('aws-explorer.ui.buffer_editor')
 local metrics_ui = require('aws-explorer.ui.metrics')
+local json_ui = require('aws-explorer.ui.json')
 
 local M = {
   id = 'sqs',
@@ -24,6 +25,18 @@ local M = {
 
 local MAX_HISTORY_ENTRY_BYTES = 64 * 1024
 local ATTR_CONCURRENCY = 6
+local active_metrics = nil
+
+local function stop_active_metrics()
+  if active_metrics and active_metrics.ctrl and active_metrics.ctrl.stop then
+    pcall(active_metrics.ctrl.stop)
+  end
+  active_metrics = nil
+end
+
+function M.clear_preview_cache()
+  stop_active_metrics()
+end
 
 local function notify(msg, level)
   vim.notify(msg, level or vim.log.levels.INFO, { title = 'AWS Explorer (SQS)' })
@@ -43,64 +56,7 @@ local function yank(text, label)
   notify(('Yanked %s: %s'):format(label, text))
 end
 
-local function pretty_json(val)
-  local encoded = type(val) == 'string' and val or vim.json.encode(val)
-  if vim.fn.executable('jq') == 1 then
-    local res = vim.system({ 'jq', '.' }, { stdin = encoded, text = true }):wait()
-    if res.code == 0 and res.stdout and vim.trim(res.stdout) ~= '' then
-      return vim.split(vim.trim(res.stdout), '\n', { plain = true })
-    end
-  end
-  local out, indent, in_str, esc = {}, 0, false, false
-  local line = {}
-  local function flush()
-    table.insert(out, string.rep('  ', indent) .. table.concat(line))
-    line = {}
-  end
-  for i = 1, #encoded do
-    local ch = encoded:sub(i, i)
-    if in_str then
-      table.insert(line, ch)
-      if esc then
-        esc = false
-      elseif ch == '\\' then
-        esc = true
-      elseif ch == '"' then
-        in_str = false
-      end
-    else
-      if ch == '"' then
-        in_str = true
-        table.insert(line, ch)
-      elseif ch == '{' or ch == '[' then
-        table.insert(line, ch)
-        local nxt = encoded:sub(i + 1, i + 1)
-        if nxt ~= '}' and nxt ~= ']' then
-          flush()
-          indent = indent + 1
-        end
-      elseif ch == '}' or ch == ']' then
-        local prev = encoded:sub(i - 1, i - 1)
-        if prev ~= '{' and prev ~= '[' then
-          flush()
-          indent = math.max(0, indent - 1)
-        end
-        table.insert(line, ch)
-      elseif ch == ',' then
-        table.insert(line, ch)
-        flush()
-      elseif ch == ':' then
-        table.insert(line, ': ')
-      elseif not ch:match('%s') then
-        table.insert(line, ch)
-      end
-    end
-  end
-  if #line > 0 then
-    flush()
-  end
-  return out
-end
+local pretty_json = json_ui.pretty
 
 local function body_size_bytes(body)
   if type(body) == 'string' then
@@ -1058,6 +1014,7 @@ local function paint_preview(ctx, title, lines, ft)
 end
 
 function M.preview_in_pane(node, ctx)
+  stop_active_metrics()
   if not node then
     paint_preview(ctx, 'Preview', { '' })
     return
@@ -1323,23 +1280,15 @@ function M.inspect(node)
     return
   end
   if node.kind == 'sqs_message' and node.msg then
-    popup.show('SQS Message Details', format_message_details(node.msg))
+    popup.show('SQS Message (Raw JSON)', pretty_json(node.msg), { ft = 'json' })
     return
   end
   if node.kind == 'sqs_history_item' and node.entry then
-    local hdr = { 'Sent:      ' .. tostring(node.entry.ts or 'unknown') }
-    if node.entry.message_id and node.entry.message_id ~= '' then
-      table.insert(hdr, 'MessageId: ' .. node.entry.message_id)
-    end
-    popup.show('SQS Sent Details', format_payload_details(hdr, node.entry.payload))
+    popup.show('SQS Sent Entry (Raw JSON)', pretty_json(node.entry), { ft = 'json' })
     return
   end
   if node.kind == 'sqs_template_item' and node.tmpl then
-    local hdr = { 'Template:  ' .. tostring(node.tmpl.name or 'unnamed') }
-    if node.tmpl.ts and node.tmpl.ts ~= '' then
-      table.insert(hdr, 'Updated:   ' .. node.tmpl.ts)
-    end
-    popup.show('SQS Template Details', format_payload_details(hdr, node.tmpl.payload))
+    popup.show('SQS Template (Raw JSON)', pretty_json(node.tmpl), { ft = 'json' })
     return
   end
   local qnode = resolve_queue_node(node)
@@ -1352,57 +1301,66 @@ function M.inspect(node)
       return
     end
     local attrs = (data and data.Attributes) or {}
-    local lines = {
-      'Queue:          ' .. qnode.name,
-      'URL:            ' .. qnode.queue_url,
-      'ARN:            ' .. tostring(attrs.QueueArn or 'unknown'),
-      'Type:           ' .. (qnode.is_fifo and 'FIFO' or 'Standard'),
-      'Visible:        ' .. tostring(attrs.ApproximateNumberOfMessages or '0'),
-      'In-Flight:      ' .. tostring(attrs.ApproximateNumberOfMessagesNotVisible or '0'),
-      'Delayed:        ' .. tostring(attrs.ApproximateNumberOfMessagesDelayed or '0'),
-      'VisibilityTO:   ' .. tostring(attrs.VisibilityTimeout or '') .. 's',
-      'Retention:      ' .. tostring(attrs.MessageRetentionPeriod or '') .. 's',
-      'MaxMsgSize:     ' .. icons.format_bytes(tonumber(attrs.MaximumMessageSize)),
-      'ReceiveWait:    ' .. tostring(attrs.ReceiveMessageWaitTimeSeconds or '0') .. 's',
-    }
-    if attrs.KmsMasterKeyId then
-      table.insert(lines, 'KMS Key:        ' .. tostring(attrs.KmsMasterKeyId))
-    end
-    if attrs.RedrivePolicy then
-      table.insert(lines, '')
-      table.insert(lines, '--- RedrivePolicy ---')
-      local ok_j, dec = pcall(vim.json.decode, attrs.RedrivePolicy)
-      vim.list_extend(lines, ok_j and pretty_json(dec) or { attrs.RedrivePolicy })
-    end
     M.ops.list_tags(qnode.queue_url, function(terr, tdata)
-      if not terr and tdata and tdata.Tags and next(tdata.Tags) ~= nil then
-        table.insert(lines, '')
-        table.insert(lines, '--- Tags ---')
-        for k, v in pairs(tdata.Tags) do
-          table.insert(lines, ('%s = %s'):format(k, tostring(v)))
-        end
-      end
-      popup.show('SQS Queue: ' .. qnode.name, lines)
+      local payload = {
+        QueueName = qnode.name,
+        QueueUrl = qnode.queue_url,
+        Attributes = attrs,
+        Tags = (not terr and tdata and tdata.Tags) or {},
+      }
+      popup.show('SQS Queue (Raw JSON): ' .. qnode.name, pretty_json(payload), { ft = 'json' })
     end)
   end)
 end
 
-function M.metrics(node)
+function M.metrics(node, _, picker)
   local qnode = resolve_queue_node(node)
   if not qnode then
     return
   end
+  stop_active_metrics()
   local dims = { { Name = 'QueueName', Value = qnode.name } }
-  metrics_ui.open({
+  local ctrl = metrics_ui.mount_in_preview(picker, {
     title = 'SQS Metrics · ' .. qnode.name,
+    auto_refresh = true,
     series = {
-      { id = 'visible', label = 'Messages Visible', namespace = 'AWS/SQS', metric = 'ApproximateNumberOfMessagesVisible', dimensions = dims, stat = 'Average' },
-      { id = 'inflight', label = 'Messages In-Flight', namespace = 'AWS/SQS', metric = 'ApproximateNumberOfMessagesNotVisible', dimensions = dims, stat = 'Average' },
-      { id = 'age', label = 'Oldest Message Age', namespace = 'AWS/SQS', metric = 'ApproximateAgeOfOldestMessage', dimensions = dims, stat = 'Maximum', unit = 's' },
-      { id = 'sent', label = 'Messages Sent', namespace = 'AWS/SQS', metric = 'NumberOfMessagesSent', dimensions = dims, stat = 'Sum' },
-      { id = 'deleted', label = 'Messages Deleted', namespace = 'AWS/SQS', metric = 'NumberOfMessagesDeleted', dimensions = dims, stat = 'Sum' },
+      { id = 'visible', short = 'Visible', label = 'Messages Visible', namespace = 'AWS/SQS', metric = 'ApproximateNumberOfMessagesVisible', dimensions = dims, stat = 'Average', min = 0 },
+      { id = 'inflight', short = 'InFlight', label = 'Messages In-Flight', namespace = 'AWS/SQS', metric = 'ApproximateNumberOfMessagesNotVisible', dimensions = dims, stat = 'Average', min = 0 },
+      { id = 'age', short = 'OldestAge', label = 'Oldest Message Age', namespace = 'AWS/SQS', metric = 'ApproximateAgeOfOldestMessage', dimensions = dims, stat = 'Maximum', unit = 's', min = 0 },
+      { id = 'sent', short = 'Sent', label = 'Messages Sent', namespace = 'AWS/SQS', metric = 'NumberOfMessagesSent', dimensions = dims, stat = 'Sum', min = 0 },
+      { id = 'deleted', short = 'Deleted', label = 'Messages Deleted', namespace = 'AWS/SQS', metric = 'NumberOfMessagesDeleted', dimensions = dims, stat = 'Sum', min = 0 },
     },
+    on_exit = function()
+      active_metrics = nil
+      if picker and picker.preview and picker.preview.show then
+        pcall(function()
+          picker.preview:show(picker, { force = true })
+          if picker.update_titles then
+            picker:update_titles()
+          end
+        end)
+      end
+    end,
   })
+  if ctrl then
+    active_metrics = { node_id = node.id, ctrl = ctrl }
+  end
+end
+
+function M.on_collapse(node, _, picker)
+  if active_metrics and node and active_metrics.node_id == node.id then
+    stop_active_metrics()
+    if picker and picker.preview and picker.preview.show then
+      pcall(function()
+        picker.preview:show(picker, { force = true })
+        if picker.update_titles then
+          picker:update_titles()
+        end
+      end)
+    end
+    return true
+  end
+  return false
 end
 
 function M.jump_dlq(node, drawer)

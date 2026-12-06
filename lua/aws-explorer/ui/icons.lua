@@ -27,6 +27,10 @@ M.glyphs = {
   secrets = '󰌋',
   secret = '󰟵',
   rotation = '󰑐',
+  ec2 = '󰒋',
+  instance = '󰇅',
+  security_group = '󰒃',
+  terminal = '',
 }
 
 local ext_icons = {

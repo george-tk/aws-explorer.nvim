@@ -169,10 +169,10 @@ All services share the single adaptive-width docked right panel (`ui/drawer.lua`
 - [ ] Export `cloudwatch.open_log_group()` / `tail_log_group()` for Lambda & RDS.
 
 #### Phase 5E: EC2 (Sessions, Bastion Port Forwarding, Metrics & Security Groups)
-- [ ] Add `cli.terminal()` (interactive `Snacks.terminal` with active profile, region, endpoint & ephemeral SSO role creds) + `session-manager-plugin` check in `:checkhealth`.
-- [ ] Tree: `Instances` (auto-expanded, `Name` tag + state icon + type/IP meta) + `Security Groups` (inbound/outbound rules inspector).
-- [ ] `s` **SSM Session**; `f` **SSM Port Forward** (local port or remote host via bastion, active tunnel tracker); `S` SSH / EC2 Instance Connect fallback; `c` SSM Run Command; `o` console output.
-- [ ] `M` **Instance Metrics** (CPU, Network, EBS, StatusCheck + auto-detected `CWAgent` mem/disk); `b` start/stop/reboot; `D` terminate (double-confirm ID); `K`/`p` full card; `y`/`Y` yank ID/IP/ARN.
+- [x] Add `cli.terminal()` (interactive bottom-panel `Snacks.terminal` with `config.ec2.terminal_opener` hook, active profile/region/endpoint, ephemeral SSO role creds, and per-instance session re-focus) + `session-manager-plugin` & `ssh` check in `:checkhealth`.
+- [x] Upgrade `ui/metrics.lua` with pure-Lua Unicode Braille (`U+2800`) 2×4 high-res 2-column chart grid, 6 timeframes (`15m`/`1h`/`3h`/`6h`/`24h`/`7d`), live 30s auto-refresh countdown, and `v` Braille/compact toggle.
+- [x] Multi-column EC2 panel (`Name | State | Type | IP / Rules`) with instances at depth 0 + `Security Groups` folder (inbound/outbound rules table in bottom preview).
+- [x] `l`/`M` **Live Instance Metrics** (CPU, Network, EBS, StatusCheck + auto-detected `CWAgent` mem/disk); `s` **SSM Shell Session** (bottom terminal); `c` **Connect / Run** (SSM Shell, 1s Live `btop`/`htop`/`top` over SSM, SSH, EC2 Instance Connect, SSM Run Command); `f` **SSM Port Forward** (local or remote bastion + active tunnel tracker); `b` Start/Stop/Reboot; `o` Console Output; `D` Terminate (type exact ID); `K`/`y`/`Y` inspect & yank.
 
 #### Phase 5F: Lambda
 - [ ] Tree: Functions (runtime + memory/timeout meta) → `Environment Variables`, `Aliases & Versions`, `Event Source Mappings`, `Logs`.

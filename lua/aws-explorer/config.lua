@@ -21,6 +21,7 @@ local M = {}
 ---@field s3 { page_size: integer, download_dir?: string, max_edit_bytes: integer, max_preview_bytes: integer }
 ---@field sqs { max_messages: integer, wait_time_seconds: integer, history_limit: integer }
 ---@field secretsmanager { include_deleted: boolean, clipboard_clear_secs: integer }
+---@field ec2 { ssh_user: string, metrics_refresh_secs: integer, terminal_opener?: fun(cmd: string[], opts: table): table|nil }
 
 M.defaults = {
   aws_bin = 'aws',
@@ -30,7 +31,7 @@ M.defaults = {
   timeout_ms = 30000,
   persist_state = true,
   profiles = {},
-  services = { 's3', 'sqs', 'secretsmanager' },
+  services = { 's3', 'sqs', 'secretsmanager', 'ec2' },
   sso = {
     auto_login = true,
     default_region = 'eu-west-2',
@@ -56,6 +57,11 @@ M.defaults = {
   secretsmanager = {
     include_deleted = true,
     clipboard_clear_secs = 30,
+  },
+  ec2 = {
+    ssh_user = 'ec2-user',
+    metrics_refresh_secs = 30,
+    terminal_opener = nil,
   },
 }
 

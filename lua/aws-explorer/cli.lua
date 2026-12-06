@@ -3,6 +3,8 @@ local state = require('aws-explorer.state')
 
 local M = {}
 
+local active_terminals = {}
+
 local function has_flag(args, flag)
   for _, arg in ipairs(args) do
     if arg == flag or vim.startswith(arg, flag .. '=') then
@@ -234,6 +236,133 @@ function M.list_profiles()
   local names = vim.tbl_keys(seen)
   table.sort(names)
   return names
+end
+
+local function refocus_terminal(handle)
+  if not handle then
+    return false
+  end
+  if handle.win and vim.api.nvim_win_is_valid(handle.win) then
+    vim.api.nvim_set_current_win(handle.win)
+    vim.cmd('startinsert')
+    return true
+  end
+  if handle.buf and vim.api.nvim_buf_is_valid(handle.buf) and handle.show then
+    local ok = pcall(function()
+      handle:show()
+      if handle.win and vim.api.nvim_win_is_valid(handle.win) then
+        vim.api.nvim_set_current_win(handle.win)
+      end
+      vim.cmd('startinsert')
+    end)
+    if ok then
+      return true
+    end
+  end
+  return false
+end
+
+--- Open an interactive terminal (bottom panel by default) with active AWS profile, region,
+--- endpoint, and ephemeral SSO role credentials injected into its environment.
+---@param args string[]|nil AWS CLI subcommand args (omit when opts.raw_cmd is set)
+---@param opts? { raw_cmd?: string[], title?: string, session_key?: string, env?: table<string, string>, on_open?: fun(handle: table) }
+function M.terminal(args, opts)
+  opts = opts or {}
+
+  if opts.session_key and active_terminals[opts.session_key] then
+    if refocus_terminal(active_terminals[opts.session_key]) then
+      if opts.on_open then
+        opts.on_open(active_terminals[opts.session_key])
+      end
+      return
+    end
+    active_terminals[opts.session_key] = nil
+  end
+
+  local ctx = state.context()
+
+  local function launch(extra_env)
+    local cmd, env
+    if opts.raw_cmd then
+      cmd = vim.deepcopy(opts.raw_cmd)
+      env = vim.tbl_extend('force', { AWS_PAGER = '' }, ctx.env or {}, opts.env or {}, extra_env or {})
+      if ctx.region and ctx.region ~= '' then
+        env.AWS_REGION = env.AWS_REGION or ctx.region
+        env.AWS_DEFAULT_REGION = env.AWS_DEFAULT_REGION or ctx.region
+      end
+    else
+      local run_opts = {
+        raw = true,
+        env = vim.tbl_extend('force', {}, opts.env or {}, extra_env or {}),
+      }
+      cmd, env = M.build_cmd(args or {}, run_opts)
+    end
+
+    local ec2_cfg = config.get().ec2 or {}
+    local handle
+    if type(ec2_cfg.terminal_opener) == 'function' then
+      handle = ec2_cfg.terminal_opener(cmd, {
+        env = env,
+        title = opts.title,
+        session_key = opts.session_key,
+      })
+    else
+      local ok_snacks, Snacks = pcall(require, 'snacks')
+      if not (ok_snacks and Snacks and Snacks.terminal and Snacks.terminal.open) then
+        vim.notify('Snacks.terminal is required for interactive AWS sessions.', vim.log.levels.ERROR, { title = 'AWS Explorer' })
+        return
+      end
+      handle = Snacks.terminal.open(cmd, {
+        env = env,
+        interactive = true,
+        win = {
+          position = 'bottom',
+          height = 0.38,
+          wo = {
+            winbar = '',
+            winfixheight = true,
+            winfixbuf = true,
+          },
+          on_buf = function(term)
+            if term and term.buf and vim.api.nvim_buf_is_valid(term.buf) then
+              vim.b[term.buf].panel_zone = 'bottom'
+              vim.b[term.buf].panel_type = 'terminal'
+              if opts.title then
+                vim.b[term.buf].aws_terminal_title = opts.title
+              end
+            end
+          end,
+        },
+      })
+    end
+
+    if opts.session_key and handle then
+      active_terminals[opts.session_key] = handle
+    end
+    if opts.on_open and handle then
+      opts.on_open(handle)
+    end
+  end
+
+  if ctx.kind == 'sso_role' and ctx.sso_session and ctx.sso_account_id and ctx.sso_role_name then
+    local aws_config = require('aws-explorer.aws_config')
+    local sso = require('aws-explorer.sso')
+    local sess = aws_config.load().sso_sessions[ctx.sso_session]
+    if not sess then
+      vim.notify(('SSO session `%s` not found in ~/.aws/config'):format(ctx.sso_session), vim.log.levels.ERROR, { title = 'AWS Explorer' })
+      return
+    end
+    sso.get_role_credentials(sess, ctx.sso_account_id, ctx.sso_role_name, function(err_msg, role_env)
+      if err_msg or not role_env then
+        vim.notify(err_msg or 'Failed to obtain temporary SSO role credentials', vim.log.levels.ERROR, { title = 'AWS Explorer' })
+        return
+      end
+      launch(role_env)
+    end)
+    return
+  end
+
+  launch(nil)
 end
 
 return M

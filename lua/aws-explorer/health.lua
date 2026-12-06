@@ -36,6 +36,21 @@ function M.check()
     return
   end
 
+  if vim.fn.executable('session-manager-plugin') == 1 then
+    vim.health.ok('AWS session-manager-plugin found (EC2 SSM sessions enabled)')
+  else
+    vim.health.warn('AWS session-manager-plugin not found in PATH (EC2 SSM shell/port-forward unavailable)', {
+      'Install AWS Session Manager Plugin: https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html',
+      'SSH and EC2 Instance Connect fallbacks remain available.',
+    })
+  end
+
+  if vim.fn.executable('ssh') == 1 then
+    vim.health.ok('ssh found in PATH')
+  else
+    vim.health.info('ssh not found in PATH')
+  end
+
   local ctx = state.context()
   vim.health.info(
     ('Active context: profile=%s, region=%s, endpoint=%s'):format(

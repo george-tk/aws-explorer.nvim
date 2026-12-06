@@ -194,3 +194,58 @@ mksecret "standalone-api-token" \
 
 echo "Seeded Floci Secrets Manager secrets:"
 aws secretsmanager list-secrets --query 'SecretList[].Name' --output table
+
+# EC2 mock instances, Security Groups, and CloudWatch metrics
+web_sg="$(aws ec2 describe-security-groups --filters Name=group-name,Values=web-prod-sg --query 'SecurityGroups[0].GroupId' --output text 2>/dev/null || true)"
+if [ -z "$web_sg" ] || [ "$web_sg" = "None" ]; then
+  web_sg="$(aws ec2 create-security-group --group-name web-prod-sg --description "Production web ingress (HTTPS + SSM)" --query GroupId --output text)"
+  aws ec2 authorize-security-group-ingress --group-id "$web_sg" --protocol tcp --port 443 --cidr 0.0.0.0/0 >/dev/null 2>&1 || true
+  aws ec2 authorize-security-group-ingress --group-id "$web_sg" --protocol tcp --port 80 --cidr 0.0.0.0/0 >/dev/null 2>&1 || true
+fi
+
+db_sg="$(aws ec2 describe-security-groups --filters Name=group-name,Values=internal-db-sg --query 'SecurityGroups[0].GroupId' --output text 2>/dev/null || true)"
+if [ -z "$db_sg" ] || [ "$db_sg" = "None" ]; then
+  db_sg="$(aws ec2 create-security-group --group-name internal-db-sg --description "Internal PostgreSQL access from web tier" --query GroupId --output text)"
+  aws ec2 authorize-security-group-ingress --group-id "$db_sg" --protocol tcp --port 5432 --cidr 10.0.0.0/16 >/dev/null 2>&1 || true
+fi
+
+mkinstance() {
+  local name="$1"
+  local itype="$2"
+  local sg="$3"
+  local existing
+  existing="$(aws ec2 describe-instances --filters "Name=tag:Name,Values=$name" "Name=instance-state-name,Values=running,stopped,pending" --query 'Reservations[0].Instances[0].InstanceId' --output text 2>/dev/null || true)"
+  if [ -n "$existing" ] && [ "$existing" != "None" ]; then
+    echo "$existing"
+    return
+  fi
+  aws ec2 run-instances \
+    --image-id ami-0123456789abcdef0 \
+    --instance-type "$itype" \
+    --security-group-ids "$sg" \
+    --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$name},{Key=Environment,Value=local-floci}]" \
+    --query 'Instances[0].InstanceId' --output text
+}
+
+web_id="$(mkinstance "web-prod-01" "t3.medium" "$web_sg")"
+worker_id="$(mkinstance "worker-staging-01" "c6i.large" "$web_sg")"
+bastion_id="$(mkinstance "bastion-dev-01" "t3.micro" "$db_sg")"
+
+# Seed realistic 1-hour CloudWatch metrics (AWS/EC2 + CWAgent) for web-prod-01
+now_epoch="$(date -u +%s)"
+cpu_vals=(24 28 31 35 42 58 72 64 51 44 39 46 53 61 48 41 37 43 49 55)
+mem_vals=(54 55 56 58 60 63 66 65 62 61 60 61 62 64 63 62 61 62 63 64)
+net_in_vals=(120000 185000 240000 310000 490000 620000 580000 410000 320000 290000 270000 350000 430000 510000 390000 310000 280000 340000 420000 460000)
+net_out_vals=(80000 120000 160000 210000 330000 440000 410000 280000 220000 190000 180000 240000 290000 350000 260000 210000 190000 230000 280000 310000)
+
+for idx in "${!cpu_vals[@]}"; do
+  offset=$(( (19 - idx) * 180 ))
+  ts="$(date -u -d "@$((now_epoch - offset))" +%Y-%m-%dT%H:%M:%SZ)"
+  aws cloudwatch put-metric-data --namespace AWS/EC2 --metric-data \
+    "[{\"MetricName\":\"CPUUtilization\",\"Dimensions\":[{\"Name\":\"InstanceId\",\"Value\":\"$web_id\"}],\"Timestamp\":\"$ts\",\"Value\":${cpu_vals[$idx]},\"Unit\":\"Percent\"},{\"MetricName\":\"NetworkIn\",\"Dimensions\":[{\"Name\":\"InstanceId\",\"Value\":\"$web_id\"}],\"Timestamp\":\"$ts\",\"Value\":${net_in_vals[$idx]},\"Unit\":\"Bytes\"},{\"MetricName\":\"NetworkOut\",\"Dimensions\":[{\"Name\":\"InstanceId\",\"Value\":\"$web_id\"}],\"Timestamp\":\"$ts\",\"Value\":${net_out_vals[$idx]},\"Unit\":\"Bytes\"},{\"MetricName\":\"StatusCheckFailed\",\"Dimensions\":[{\"Name\":\"InstanceId\",\"Value\":\"$web_id\"}],\"Timestamp\":\"$ts\",\"Value\":0,\"Unit\":\"Count\"}]" >/dev/null 2>&1 || true
+  aws cloudwatch put-metric-data --namespace CWAgent --metric-data \
+    "[{\"MetricName\":\"mem_used_percent\",\"Dimensions\":[{\"Name\":\"InstanceId\",\"Value\":\"$web_id\"}],\"Timestamp\":\"$ts\",\"Value\":${mem_vals[$idx]},\"Unit\":\"Percent\"}]" >/dev/null 2>&1 || true
+done
+
+echo "Seeded Floci EC2 instances:"
+aws ec2 describe-instances --query 'Reservations[].Instances[].[InstanceId,InstanceType,State.Name,Tags[?Key==`Name`].Value|[0]]' --output table

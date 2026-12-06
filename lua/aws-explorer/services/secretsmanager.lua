@@ -5,6 +5,7 @@ local icons = require('aws-explorer.ui.icons')
 local popup = require('aws-explorer.ui.popup')
 local inline_input = require('aws-explorer.ui.inline_input')
 local buffer_editor = require('aws-explorer.ui.buffer_editor')
+local json_ui = require('aws-explorer.ui.json')
 
 local M = {
   id = 'secretsmanager',
@@ -78,64 +79,7 @@ local function yank_sensitive(text, label)
   end
 end
 
-local function pretty_json(val)
-  local encoded = type(val) == 'string' and val or vim.json.encode(val)
-  if vim.fn.executable('jq') == 1 then
-    local res = vim.system({ 'jq', '.' }, { stdin = encoded, text = true }):wait()
-    if res.code == 0 and res.stdout and vim.trim(res.stdout) ~= '' then
-      return vim.split(vim.trim(res.stdout), '\n', { plain = true })
-    end
-  end
-  local out, indent, in_str, esc = {}, 0, false, false
-  local line = {}
-  local function flush()
-    table.insert(out, string.rep('  ', indent) .. table.concat(line))
-    line = {}
-  end
-  for i = 1, #encoded do
-    local ch = encoded:sub(i, i)
-    if in_str then
-      table.insert(line, ch)
-      if esc then
-        esc = false
-      elseif ch == '\\' then
-        esc = true
-      elseif ch == '"' then
-        in_str = false
-      end
-    else
-      if ch == '"' then
-        in_str = true
-        table.insert(line, ch)
-      elseif ch == '{' or ch == '[' then
-        table.insert(line, ch)
-        local nxt = encoded:sub(i + 1, i + 1)
-        if nxt ~= '}' and nxt ~= ']' then
-          flush()
-          indent = indent + 1
-        end
-      elseif ch == '}' or ch == ']' then
-        local prev = encoded:sub(i - 1, i - 1)
-        if prev ~= '{' and prev ~= '[' then
-          flush()
-          indent = math.max(0, indent - 1)
-        end
-        table.insert(line, ch)
-      elseif ch == ',' then
-        table.insert(line, ch)
-        flush()
-      elseif ch == ':' then
-        table.insert(line, ': ')
-      elseif not ch:match('%s') then
-        table.insert(line, ch)
-      end
-    end
-  end
-  if #line > 0 then
-    flush()
-  end
-  return out
-end
+local pretty_json = json_ui.pretty
 
 -------------------------------------------------------------------------------
 -- Pure Formatters, Masking & Virtual `/` Tree Builder
@@ -732,7 +676,7 @@ function M.copy_json_key(node)
   end)
 end
 
-function M.edit(node, drawer)
+function M.edit(node, drawer, picker)
   if node.kind ~= 'secret' or not ensure_writable() then
     return
   end
@@ -761,6 +705,9 @@ function M.edit(node, drawer)
           end
           value_cache[node.id] = content
           notify('Updated secret: ' .. node.name)
+          if reveal_mode[node.id] then
+            force_redraw_preview(picker)
+          end
           if drawer then
             drawer.refresh_node_id('sm::root')
           end
@@ -882,7 +829,7 @@ local function open_sensitive_scratch(title, lines, ft)
   return buf
 end
 
-function M.versions(node)
+function M.versions(node, drawer, picker)
   if node.kind ~= 'secret' then
     return
   end
@@ -924,7 +871,10 @@ function M.versions(node)
           end
           local vlines, vft = format_unmasked_secret(vdata and vdata.SecretString or '')
           if act == 'Preview this version' then
-            popup.show(('Version %s'):format(tostring(chosen.VersionId):sub(1, 12)), vlines, { filetype = vft })
+            local vtitle = ('Version %s (h:back)'):format(tostring(chosen.VersionId):sub(1, 12))
+            if not (drawer and drawer.show_in_preview and drawer.show_in_preview(picker, vtitle, vlines, { ft = vft, focus = true })) then
+              popup.show(vtitle, vlines, { ft = vft })
+            end
             return
           end
           M.ops.get_secret_value(node.name, nil, function(cerr, cdata)
@@ -1095,33 +1045,7 @@ function M.inspect(node)
       notify(err.message, vim.log.levels.ERROR)
       return
     end
-    data = data or {}
-    local lines = {
-      'Name:          ' .. tostring(data.Name or node.name),
-      'ARN:           ' .. tostring(data.ARN or node.arn or 'unknown'),
-      'Status:        ' .. (data.DeletedDate and ('Pending deletion (' .. M.format_iso_timestamp(data.DeletedDate) .. ')') or 'Active'),
-      'Description:   ' .. tostring(data.Description or '—'),
-      'KMS Key:       ' .. tostring(data.KmsKeyId or 'aws/secretsmanager (default)'),
-      'Rotation:      ' .. M.format_rotation(data),
-      'Created:       ' .. M.format_iso_timestamp(data.CreatedDate),
-      'Last Changed:  ' .. M.format_iso_timestamp(data.LastChangedDate),
-      'Last Accessed: ' .. M.format_iso_timestamp(data.LastAccessedDate),
-    }
-    if data.VersionIdsToStages and next(data.VersionIdsToStages) ~= nil then
-      table.insert(lines, '')
-      table.insert(lines, '--- Versions ---')
-      for vid, stages in pairs(data.VersionIdsToStages) do
-        table.insert(lines, ('%s  [%s]'):format(vid:sub(1, 12), table.concat(stages, ', ')))
-      end
-    end
-    if data.Tags and #data.Tags > 0 then
-      table.insert(lines, '')
-      table.insert(lines, '--- Tags ---')
-      for _, t in ipairs(data.Tags) do
-        table.insert(lines, ('%s = %s'):format(tostring(t.Key), tostring(t.Value)))
-      end
-    end
-    popup.show('Secret: ' .. node.label, lines)
+    popup.show('Secret (Raw JSON): ' .. node.label, pretty_json(data or {}), { ft = 'json' })
   end)
 end
 

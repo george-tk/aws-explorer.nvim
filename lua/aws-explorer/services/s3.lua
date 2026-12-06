@@ -4,6 +4,7 @@ local cli = require('aws-explorer.cli')
 local icons = require('aws-explorer.ui.icons')
 local popup = require('aws-explorer.ui.popup')
 local inline_input = require('aws-explorer.ui.inline_input')
+local json_ui = require('aws-explorer.ui.json')
 
 local M = {
   id = 's3',
@@ -15,6 +16,7 @@ local M = {
     { key = 'd', desc = 'Download to local folder', fn = 'download' },
     { key = 'm', desc = 'Move (S3 pick-mode)', fn = 'move', mutating = true },
     { key = 'c', desc = 'Copy (S3 pick-mode)', fn = 'copy', mutating = true },
+    { key = 'O', desc = 'Open object read-only in editor', fn = 'preview' },
   },
   default_sort = { id = 'last_modified', desc = true },
   default_preview = true,
@@ -502,12 +504,13 @@ end
 
 function M.inspect(node)
   if node.kind == 'bucket' then
-    popup.show('S3 Bucket: ' .. node.bucket, {
-      'Name:     ' .. node.bucket,
-      'Created:  ' .. tostring(node.created or 'unknown'),
-      'URI:      ' .. s3_uri(node),
-      'ARN:      ' .. s3_arn(node),
-    })
+    local payload = {
+      Name = node.bucket,
+      CreationDate = node.created,
+      URI = s3_uri(node),
+      ARN = s3_arn(node),
+    }
+    popup.show('S3 Bucket (Raw JSON): ' .. node.bucket, json_ui.pretty(payload), { ft = 'json' })
     return
   end
 
@@ -517,19 +520,13 @@ function M.inspect(node)
         notify(err.message, vim.log.levels.ERROR)
         return
       end
-      data = data or {}
-      local size = data.ContentLength or node.size
-      popup.show('S3 Object: ' .. node.name, {
-        'Bucket:        ' .. node.bucket,
-        'Key:           ' .. node.key,
-        'Size:          ' .. (size and (icons.format_bytes(size) .. ' (' .. tostring(size) .. ' bytes)') or 'unknown'),
-        'Content-Type:  ' .. tostring(data.ContentType or 'unknown'),
-        'Last Modified: ' .. tostring(data.LastModified or node.last_modified or 'unknown'),
-        'ETag:          ' .. tostring(data.ETag or node.etag or 'unknown'),
-        'Storage Class: ' .. tostring(data.StorageClass or node.storage_class or 'STANDARD'),
-        'URI:           ' .. s3_uri(node),
-        'ARN:           ' .. s3_arn(node),
-      })
+      local payload = vim.tbl_extend('force', {
+        Bucket = node.bucket,
+        Key = node.key,
+        URI = s3_uri(node),
+        ARN = s3_arn(node),
+      }, data or {})
+      popup.show('S3 Object (Raw JSON): ' .. node.name, json_ui.pretty(payload), { ft = 'json' })
     end)
   end
 end
@@ -707,8 +704,11 @@ function M.edit(node, drawer)
   end)
 end
 
-function M.open(node, drawer)
+function M.open(node, drawer, picker)
   if node.kind == 'object' then
+    if drawer and drawer.focus_preview and drawer.focus_preview(picker) then
+      return
+    end
     M.preview(node, drawer)
   end
 end
