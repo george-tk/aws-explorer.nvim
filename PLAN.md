@@ -162,11 +162,11 @@ All services share the single adaptive-width docked right panel (`ui/drawer.lua`
 - [x] Progressive `l` reveal in the bottom preview pane (1st `l` fetches memory-only & renders key-preserving masked JSON / masked plaintext; 2nd `l` unmasks; auto-re-masks on row change or `h`); `c` copy raw value & `C` **Copy JSON Key** fuzzy picker (both with 30s clipboard auto-clear).
 - [x] `e` edit secret (`ui/buffer_editor.lua`, `sensitive = true` zero disk persistence → `put-secret-value`); `E` edit secret settings (description, KMS key, tags); `v` **Version History & `:diffthis`**; `o` rotate; `u` restore; `a`/`D` create/delete; `K` inspect; `y`/`Y` yank name/ARN.
 
-#### Phase 5D: CloudWatch (Logs, Live Tail, Insights & Alarms)
-- [ ] Add `cli.stream()` + `ui/log_viewer.lua` (timestamp/level highlights, `J` JSON pretty-print, `<Space>` pause/resume tail, `/` filter, `S` save).
-- [ ] Tree: `Log Groups` (auto-expanded) → `Log Streams` (paginated) + `Alarms` (sorted `ALARM` first).
-- [ ] `l`/`p` recent log events / alarm history; `t` **Live Tail** (`aws logs tail --follow`); `f` filter events; `Q` **Logs Insights** query buffer; `T` retention; `M` alarm metric chart; `D` delete.
-- [ ] Export `cloudwatch.open_log_group()` / `tail_log_group()` for Lambda & RDS.
+#### Phase 5D: CloudWatch (Logs, Live Tail, Insights, Alarms & Auto-Structured Log Table)
+- [x] Add `cli.stream()` + `ui/log_viewer.lua` (pure-Lua auto-structuring parser for JSON/NDJSON, logfmt `k=v`, and semi-structured text logs; `v` `table`/`raw`/`json` views, `<CR>`/`K` row details, `L` level filter, `/` in-memory search, `<Space>` pause/resume tail, `s` save, plus `:AwsExplorer logview` for any local raw log buffer).
+- [x] Multi-column CloudWatch panel (`Name | Ret. / State | Stored / Metric | Last Event`) with Log Groups (expand → newest-first Log Streams) + `Alarms` (sorted `ALARM` first).
+- [x] `l` structured log table / alarm state history in bottom preview; `t` **Live Tail** (`aws logs tail --follow`); `f` server-side `filter-log-events`; `Q` **Logs Insights** query buffer; `M` alarm **Live Braille Metric Chart**; `T` retention; `D` delete; `K`/`y`/`Y` raw JSON & yank.
+- [x] Export `cloudwatch.open_log_group()` / `tail_log_group()` for Lambda & RDS.
 
 #### Phase 5E: EC2 (Sessions, Bastion Port Forwarding, Metrics & Security Groups)
 - [x] Add `cli.terminal()` (interactive bottom-panel `Snacks.terminal` with `config.ec2.terminal_opener` hook, active profile/region/endpoint, ephemeral SSO role creds, and per-instance session re-focus) + `session-manager-plugin` & `ssh` check in `:checkhealth`.

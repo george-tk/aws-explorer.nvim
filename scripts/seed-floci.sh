@@ -249,3 +249,75 @@ done
 
 echo "Seeded Floci EC2 instances:"
 aws ec2 describe-instances --query 'Reservations[].Instances[].[InstanceId,InstanceType,State.Name,Tags[?Key==`Name`].Value|[0]]' --output table
+
+# CloudWatch Logs (JSON, logfmt, and text formats) + Alarms
+mklog() {
+  local group="$1"
+  local stream="$2"
+  local retention="$3"
+  aws logs create-log-group --log-group-name "$group" >/dev/null 2>&1 || true
+  if [ -n "$retention" ] && [ "$retention" != "0" ]; then
+    aws logs put-retention-policy --log-group-name "$group" --retention-in-days "$retention" >/dev/null 2>&1 || true
+  fi
+  aws logs create-log-stream --log-group-name "$group" --log-stream-name "$stream" >/dev/null 2>&1 || true
+}
+
+now_ms=$(( $(date -u +%s) * 1000 ))
+
+mklog "/aws/lambda/orders-processor" "2026/12/06/[\$LATEST]a1b2c3d4" "30"
+aws logs put-log-events --log-group-name "/aws/lambda/orders-processor" --log-stream-name "2026/12/06/[\$LATEST]a1b2c3d4" --log-events \
+  "timestamp=$((now_ms - 120000)),message={\"timestamp\":\"2026-12-06T21:40:01Z\",\"level\":\"INFO\",\"service\":\"orders-processor\",\"orderId\":\"ord-1001\",\"duration_ms\":42,\"message\":\"Order validated and queued\"}" \
+  "timestamp=$((now_ms - 90000)),message={\"timestamp\":\"2026-12-06T21:40:31Z\",\"level\":\"WARN\",\"service\":\"orders-processor\",\"orderId\":\"ord-1002\",\"duration_ms\":890,\"message\":\"Stripe retry attempt 1 of 3\"}" \
+  "timestamp=$((now_ms - 60000)),message={\"timestamp\":\"2026-12-06T21:41:01Z\",\"level\":\"ERROR\",\"service\":\"orders-processor\",\"orderId\":\"ord-1002\",\"duration_ms\":4120,\"message\":\"Payment gateway timeout after 3 retries\"}" \
+  "timestamp=$((now_ms - 30000)),message={\"timestamp\":\"2026-12-06T21:41:31Z\",\"level\":\"INFO\",\"service\":\"orders-processor\",\"orderId\":\"ord-1003\",\"duration_ms\":38,\"message\":\"Order settled successfully\"}" >/dev/null 2>&1 || true
+
+mklog "/ecs/checkout-api" "ecs/checkout/9f8e7d6c" "14"
+aws logs put-log-events --log-group-name "/ecs/checkout-api" --log-stream-name "ecs/checkout/9f8e7d6c" --log-events \
+  "timestamp=$((now_ms - 100000)),message=ts=2026-12-06T21:40:10Z level=info svc=checkout method=POST status=200 duration_ms=54 msg=\"checkout completed\"" \
+  "timestamp=$((now_ms - 70000)),message=ts=2026-12-06T21:40:40Z level=warn svc=checkout method=POST status=429 duration_ms=12 msg=\"rate limit near threshold\"" \
+  "timestamp=$((now_ms - 40000)),message=ts=2026-12-06T21:41:10Z level=error svc=checkout method=POST status=502 duration_ms=3005 msg=\"upstream inventory unavailable\"" >/dev/null 2>&1 || true
+
+mklog "/ec2/nginx-access" "web-prod-01" "7"
+aws logs put-log-events --log-group-name "/ec2/nginx-access" --log-stream-name "web-prod-01" --log-events \
+  "timestamp=$((now_ms - 80000)),message=2026-12-06T21:40:20Z INFO [nginx] GET /api/v1/orders 200 18ms" \
+  "timestamp=$((now_ms - 50000)),message=2026-12-06T21:40:50Z WARN [nginx] Slow upstream response on /api/v1/checkout (1.42s)" \
+  "timestamp=$((now_ms - 20000)),message=2026-12-06T21:41:20Z ERROR [nginx] 502 Bad Gateway connecting to 10.0.1.42:8080" >/dev/null 2>&1 || true
+
+aws cloudwatch put-metric-alarm \
+  --alarm-name "web-prod-01-high-cpu" \
+  --alarm-description "CPU above 70% on web-prod-01" \
+  --namespace "AWS/EC2" \
+  --metric-name "CPUUtilization" \
+  --dimensions "Name=InstanceId,Value=$web_id" \
+  --statistic Average \
+  --period 60 \
+  --evaluation-periods 2 \
+  --threshold 70 \
+  --comparison-operator GreaterThanThreshold >/dev/null 2>&1 || true
+
+aws cloudwatch set-alarm-state \
+  --alarm-name "web-prod-01-high-cpu" \
+  --state-value ALARM \
+  --state-reason "Threshold Crossed: 1 datapoint [72.0] was greater than the threshold (70.0)." >/dev/null 2>&1 || true
+
+aws cloudwatch put-metric-alarm \
+  --alarm-name "orders-dlq-depth" \
+  --alarm-description "Messages accumulating in orders-events-dev-dlq" \
+  --namespace "AWS/SQS" \
+  --metric-name "ApproximateNumberOfMessagesVisible" \
+  --dimensions "Name=QueueName,Value=orders-events-dev-dlq" \
+  --statistic Maximum \
+  --period 60 \
+  --evaluation-periods 1 \
+  --threshold 5 \
+  --comparison-operator GreaterThanThreshold >/dev/null 2>&1 || true
+
+aws cloudwatch set-alarm-state \
+  --alarm-name "orders-dlq-depth" \
+  --state-value OK \
+  --state-reason "Threshold OK: latest value 1.0 <= 5.0." >/dev/null 2>&1 || true
+
+echo "Seeded Floci CloudWatch Log Groups:"
+aws logs describe-log-groups --query 'logGroups[].logGroupName' --output table
+echo "Seeded Floci CloudWatch Alarms:"
+aws cloudwatch describe-alarms --query 'MetricAlarms[].[AlarmName,StateValue,MetricName]' --output table

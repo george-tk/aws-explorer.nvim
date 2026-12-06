@@ -862,6 +862,7 @@ local function create_controller(buf, win, opts)
   local timer = nil
   local stopped = false
   local bound_keys = {}
+  local aucmd_ids = {}
 
   local function stop_timer()
     if timer then
@@ -994,8 +995,21 @@ local function create_controller(buf, win, opts)
     end
     stopped = true
     stop_timer()
+    for _, aid in ipairs(aucmd_ids) do
+      pcall(vim.api.nvim_del_autocmd, aid)
+    end
+    aucmd_ids = {}
     if opts.in_preview then
       unbind_keys()
+      if win and vim.api.nvim_win_is_valid(win) then
+        pcall(function()
+          vim.wo[win].wrap = true
+        end)
+      end
+      local ok_d, drawer = pcall(require, 'aws-explorer.ui.drawer')
+      if ok_d and drawer.sync_preview_nav then
+        pcall(drawer.sync_preview_nav)
+      end
     end
   end
 
@@ -1052,20 +1066,20 @@ local function create_controller(buf, win, opts)
     bind('<Esc>', on_close)
   end
 
-  vim.api.nvim_create_autocmd('WinResized', {
+  table.insert(aucmd_ids, vim.api.nvim_create_autocmd('WinResized', {
     buffer = buf,
     callback = function()
       if not stopped then
         paint()
       end
     end,
-  })
+  }))
 
-  vim.api.nvim_create_autocmd('BufWipeout', {
+  table.insert(aucmd_ids, vim.api.nvim_create_autocmd('BufWipeout', {
     buffer = buf,
     once = true,
     callback = stop,
-  })
+  }))
 
   if view.auto_refresh then
     start_timer()

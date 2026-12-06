@@ -31,6 +31,10 @@ M.glyphs = {
   instance = '󰇅',
   security_group = '󰒃',
   terminal = '',
+  cloudwatch = '󰈈',
+  log_group = '󰌱',
+  log_stream = '󰦨',
+  alarm = '󰀠',
 }
 
 local ext_icons = {

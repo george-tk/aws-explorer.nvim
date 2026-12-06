@@ -10,6 +10,7 @@ local BUILTIN = {
   sqs = 'aws-explorer.services.sqs',
   secretsmanager = 'aws-explorer.services.secretsmanager',
   ec2 = 'aws-explorer.services.ec2',
+  cloudwatch = 'aws-explorer.services.cloudwatch',
 }
 
 ---@param service table

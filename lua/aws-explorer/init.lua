@@ -31,8 +31,12 @@ local function register_commands()
       drawer.toggle()
     elseif sub == 'open' then
       drawer.open(opts.fargs[2])
-    elseif sub == 's3' or sub == 'sqs' or sub == 'secretsmanager' or sub == 'ec2' then
+    elseif sub == 's3' or sub == 'sqs' or sub == 'secretsmanager' or sub == 'ec2' or sub == 'cloudwatch' then
       drawer.open(sub)
+    elseif sub == 'logs' then
+      drawer.open('cloudwatch')
+    elseif sub == 'logview' then
+      require('aws-explorer.ui.log_viewer').open_buffer(vim.api.nvim_get_current_buf())
     elseif sub == 'secrets' then
       drawer.open('secretsmanager')
     elseif sub == 'close' then
@@ -85,7 +89,7 @@ local function register_commands()
     complete = function(_, line)
       local parts = vim.split(line, '%s+', { trimempty = true })
       if #parts <= 2 then
-        return { 'toggle', 'open', 'close', 's3', 'sqs', 'secrets', 'secretsmanager', 'ec2', 'profile', 'region', 'login', 'whoami', 'sso', 'status', 'health' }
+        return { 'toggle', 'open', 'close', 's3', 'sqs', 'secrets', 'secretsmanager', 'ec2', 'cloudwatch', 'logs', 'logview', 'profile', 'region', 'login', 'whoami', 'sso', 'status', 'health' }
       end
       if parts[2] == 'profile' then
         return cli.list_profiles()

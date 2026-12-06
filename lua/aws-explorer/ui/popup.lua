@@ -14,8 +14,9 @@ function M.show(title, lines, opts)
   vim.bo[buf].swapfile = false
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].modifiable = false
-  if opts.filetype then
-    vim.bo[buf].filetype = opts.filetype
+  local ft = opts.filetype or opts.ft
+  if ft and ft ~= '' then
+    vim.bo[buf].filetype = ft
   end
 
   local max_w = opts.max_width or math.floor(vim.o.columns * 0.7)

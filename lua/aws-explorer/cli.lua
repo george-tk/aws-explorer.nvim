@@ -365,4 +365,107 @@ function M.terminal(args, opts)
   launch(nil)
 end
 
+--- Stream line-by-line stdout from a long-running AWS CLI command (e.g. `aws logs tail --follow`),
+--- injecting active profile, region, endpoint, and ephemeral SSO role credentials.
+---@param args string[]
+---@param opts { on_lines: fun(lines: string[]), on_error?: fun(err: string), on_exit?: fun(code: integer), env?: table<string, string> }
+---@return { stop: fun() }
+function M.stream(args, opts)
+  opts = opts or {}
+  local ctx = state.context()
+  local stopped = false
+  local proc = nil
+  local partial = ''
+
+  local function stop()
+    if stopped then
+      return
+    end
+    stopped = true
+    if proc and proc.kill then
+      pcall(proc.kill, proc, 15)
+    end
+    proc = nil
+  end
+
+  local function start_with_env(extra_env)
+    if stopped then
+      return
+    end
+    local run_opts = {
+      raw = true,
+      env = vim.tbl_extend('force', {}, opts.env or {}, extra_env or {}),
+    }
+    local cmd, env = M.build_cmd(args, run_opts)
+    local stderr_buf = {}
+
+    proc = vim.system(cmd, {
+      text = true,
+      env = env,
+      stdout = function(err, data)
+        if stopped or err or not data then
+          return
+        end
+        partial = partial .. data:gsub('\r\n', '\n')
+        local chunks = vim.split(partial, '\n', { plain = true })
+        partial = table.remove(chunks) or ''
+        if #chunks > 0 and opts.on_lines then
+          vim.schedule(function()
+            if not stopped then
+              opts.on_lines(chunks)
+            end
+          end)
+        end
+      end,
+      stderr = function(_, data)
+        if data and data ~= '' then
+          table.insert(stderr_buf, data)
+        end
+      end,
+    }, function(res)
+      vim.schedule(function()
+        if not stopped and partial ~= '' and opts.on_lines then
+          opts.on_lines({ partial })
+          partial = ''
+        end
+        if not stopped and res.code ~= 0 and opts.on_error then
+          local msg = vim.trim(table.concat(stderr_buf, ''))
+          opts.on_error(msg ~= '' and msg or ('aws stream exited with code ' .. tostring(res.code)))
+        end
+        if opts.on_exit then
+          opts.on_exit(res.code)
+        end
+      end)
+    end)
+  end
+
+  if ctx.kind == 'sso_role' and ctx.sso_session and ctx.sso_account_id and ctx.sso_role_name then
+    local aws_config = require('aws-explorer.aws_config')
+    local sso = require('aws-explorer.sso')
+    local sess = aws_config.load().sso_sessions[ctx.sso_session]
+    if not sess then
+      if opts.on_error then
+        opts.on_error(('SSO session `%s` not found in ~/.aws/config'):format(ctx.sso_session))
+      end
+      return { stop = stop }
+    end
+    sso.get_role_credentials(sess, ctx.sso_account_id, ctx.sso_role_name, function(err_msg, role_env)
+      if stopped then
+        return
+      end
+      if err_msg or not role_env then
+        if opts.on_error then
+          opts.on_error(err_msg or 'Failed to obtain temporary SSO role credentials')
+        end
+        return
+      end
+      start_with_env(role_env)
+    end)
+    return { stop = stop }
+  end
+
+  start_with_env(nil)
+  return { stop = stop }
+end
+
 return M

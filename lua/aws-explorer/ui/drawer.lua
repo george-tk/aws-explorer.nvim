@@ -1447,8 +1447,18 @@ function M.enter_service(service_id, picker)
 end
 
 ---@param picker? table
+function M.sync_preview_nav(picker)
+  sync_preview_nav(picker)
+end
+
 function M.leave_service(picker)
   local prev = active_service
+  if prev then
+    local svc = services.get(prev)
+    if svc and svc.clear_preview_cache then
+      svc.clear_preview_cache()
+    end
+  end
   active_service = nil
   search_mode = false
   search_index = nil
@@ -1945,6 +1955,11 @@ function M.open(service_id)
       end
     end,
     on_close = function(picker)
+      for _, svc in ipairs(services.all()) do
+        if svc.clear_preview_cache then
+          pcall(svc.clear_preview_cache)
+        end
+      end
       if main_picker == picker then
         main_picker = nil
         pick_session = nil
