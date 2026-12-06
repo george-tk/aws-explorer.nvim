@@ -155,3 +155,42 @@ aws sqs send-message --queue-url "$fifo_url" \
 
 echo "Seeded Floci SQS queues:"
 aws sqs list-queues --query QueueUrls --output table
+
+# Secrets Manager mock secrets (hierarchical '/' folders + flat + JSON + plaintext)
+mksecret() {
+  local name="$1"
+  local desc="$2"
+  local val="$3"
+  if aws secretsmanager describe-secret --secret-id "$name" >/dev/null 2>&1; then
+    aws secretsmanager put-secret-value --secret-id "$name" --secret-string "$val" >/dev/null
+  else
+    aws secretsmanager create-secret --name "$name" --description "$desc" --secret-string "$val" >/dev/null
+  fi
+}
+
+mksecret "prod/database/orders-rds-credentials" \
+  "Primary PostgreSQL credentials for orders service" \
+  '{"engine":"postgres","host":"orders-prod.cluster-abc123.eu-west-2.rds.amazonaws.com","port":5432,"username":"orders_app","password":"mock-rds-password-9f8a7b","dbname":"orders"}'
+
+mksecret "prod/payments/stripe-api-key" \
+  "Stripe live API keys and webhook secret" \
+  '{"publishable_key":"pk_test_mock_51AbCdEf","secret_key":"sk_test_mock_99ZyXwVu","webhook_secret":"whsec_mock_44332211"}'
+
+mksecret "prod/auth/jwt-signing-key" \
+  "HMAC-SHA256 signing key for auth tokens" \
+  "mock-jwt-signing-secret-a1b2c3d4e5f6g7h8i9j0"
+
+mksecret "staging/webhooks/slack-bot-token" \
+  "Slack bot credentials for staging deploy alerts" \
+  '{"bot_token":"xoxb-mock-123456-abcdef","signing_secret":"mock-slack-signing-778899","channel":"#deploys-staging"}'
+
+mksecret "dev/feature-flags/overrides" \
+  "Local developer feature flag overrides" \
+  '{"new_checkout":true,"dark_mode":true,"rate_limit":500}'
+
+mksecret "standalone-api-token" \
+  "Root-level plaintext API token for partner integration" \
+  "mock-partner-api-token-xyz-987654"
+
+echo "Seeded Floci Secrets Manager secrets:"
+aws secretsmanager list-secrets --query 'SecretList[].Name' --output table

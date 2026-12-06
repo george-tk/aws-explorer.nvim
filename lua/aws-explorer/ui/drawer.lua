@@ -1131,6 +1131,12 @@ local function collapse_or_parent(picker)
     end
     return
   end
+  if active_service then
+    local svc = services.get(active_service)
+    if svc and svc.on_collapse and svc.on_collapse(node, M, picker) then
+      return
+    end
+  end
   if node.expandable and expanded[node.id] then
     expanded[node.id] = nil
     refresh_picker_view(picker, node.id)

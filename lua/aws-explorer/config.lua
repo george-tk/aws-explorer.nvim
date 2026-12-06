@@ -18,8 +18,9 @@ local M = {}
 ---@field sso { auto_login: boolean, default_region: string }
 ---@field ui { drawer: { position: 'left'|'right', width: integer } }
 ---@field services string[]
----@field s3 { page_size: integer, download_dir?: string, max_edit_bytes: integer }
+---@field s3 { page_size: integer, download_dir?: string, max_edit_bytes: integer, max_preview_bytes: integer }
 ---@field sqs { max_messages: integer, wait_time_seconds: integer, history_limit: integer }
+---@field secretsmanager { include_deleted: boolean, clipboard_clear_secs: integer }
 
 M.defaults = {
   aws_bin = 'aws',
@@ -29,7 +30,7 @@ M.defaults = {
   timeout_ms = 30000,
   persist_state = true,
   profiles = {},
-  services = { 's3', 'sqs' },
+  services = { 's3', 'sqs', 'secretsmanager' },
   sso = {
     auto_login = true,
     default_region = 'eu-west-2',
@@ -51,6 +52,10 @@ M.defaults = {
     max_messages = 10,
     wait_time_seconds = 1,
     history_limit = 25,
+  },
+  secretsmanager = {
+    include_deleted = true,
+    clipboard_clear_secs = 30,
   },
 }
 

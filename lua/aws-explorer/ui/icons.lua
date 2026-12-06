@@ -24,6 +24,9 @@ M.glyphs = {
   messages = '󰍡',
   history = '󰋚',
   pin = '󰐃',
+  secrets = '󰌋',
+  secret = '󰟵',
+  rotation = '󰑐',
 }
 
 local ext_icons = {

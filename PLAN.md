@@ -158,9 +158,9 @@ All services share the single adaptive-width docked right panel (`ui/drawer.lua`
 - [x] `d` **DLQ Redrive** (`start-message-move-task` + progress); `g` **Go to linked DLQ**; `M` **Queue Metrics**; `K` full attributes/tags.
 
 #### Phase 5C: Secrets Manager
-- [ ] Secrets tree (optional `/` prefix grouping, last-changed & rotation badges).
-- [ ] `l`/`p` masked-by-default preview (`R` to reveal, `sensitive = true` zero disk persistence); `c` copy raw value; `k` **Copy JSON Key** fuzzy picker.
-- [ ] `e` edit secret (`ui/buffer_editor.lua` → `put-secret-value`); `v` **Version History & `:diffthis`**; `o` rotate; `u` restore; `a`/`D` create/delete; `K` inspect; `y`/`Y` yank name/ARN.
+- [x] Multi-column secrets tree (`Name | Last Changed | Rotation | Status`) with virtual `/` prefix folders, `pin_top` folder grouping, and CloudTrail-safe metadata scrolling.
+- [x] Progressive `l` reveal in the bottom preview pane (1st `l` fetches memory-only & renders key-preserving masked JSON / masked plaintext; 2nd `l` unmasks; auto-re-masks on row change or `h`); `c` copy raw value & `C` **Copy JSON Key** fuzzy picker (both with 30s clipboard auto-clear).
+- [x] `e` edit secret (`ui/buffer_editor.lua`, `sensitive = true` zero disk persistence → `put-secret-value`); `E` edit secret settings (description, KMS key, tags); `v` **Version History & `:diffthis`**; `o` rotate; `u` restore; `a`/`D` create/delete; `K` inspect; `y`/`Y` yank name/ARN.
 
 #### Phase 5D: CloudWatch (Logs, Live Tail, Insights & Alarms)
 - [ ] Add `cli.stream()` + `ui/log_viewer.lua` (timestamp/level highlights, `J` JSON pretty-print, `<Space>` pause/resume tail, `/` filter, `S` save).

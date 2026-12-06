@@ -8,6 +8,7 @@ local order = {}
 local BUILTIN = {
   s3 = 'aws-explorer.services.s3',
   sqs = 'aws-explorer.services.sqs',
+  secretsmanager = 'aws-explorer.services.secretsmanager',
 }
 
 ---@param service table
