@@ -9,6 +9,7 @@ local identity = require('aws-explorer.identity')
 local sso = require('aws-explorer.sso')
 local aws_config = require('aws-explorer.aws_config')
 local services = require('aws-explorer.services')
+local table_picker = require('aws-explorer.ui.table_picker')
 
 local M = {}
 
@@ -31,6 +32,9 @@ local pick_session = nil
 local profile_mode = false
 local active_service = nil
 local bound_mode_keys = {}
+local sort_states = {}
+local zoom_mode = nil
+local preview_pref = nil
 local expanded = {}
 local cache = {}
 local loading = {}
@@ -40,6 +44,7 @@ local search_scope = nil
 local search_truncated = false
 local search_loading = false
 local search_mode = false
+local search_has_query = false
 local refresh_picker_view
 
 local function setup_highlights()
@@ -84,8 +89,7 @@ end
 local function sidebar_layout()
   local drawer_cfg = config.get().ui.drawer or {}
   return {
-    hidden = { 'input' },
-    preview = false,
+    hidden = { 'input', 'preview' },
     layout = {
       backdrop = false,
       width = drawer_cfg.width or 38,
@@ -96,13 +100,106 @@ local function sidebar_layout()
       box = 'vertical',
       { win = 'list', border = 'none' },
       { win = 'input', height = 1, border = 'top', title = ' Search ', title_pos = 'left' },
+      { win = 'preview', height = 0.45, border = 'top', title = '{preview}', title_pos = 'left' },
     },
   }
 end
 
-local function build_winbar(override_title)
+local function picker_alive(p)
+  return p ~= nil and not p.closed
+end
+
+local function active_columns_service()
+  if profile_mode or not active_service then
+    return nil
+  end
+  local svc = services.get(active_service)
+  if svc and type(svc.columns) == 'table' and #svc.columns > 0 then
+    return svc
+  end
+  return nil
+end
+
+local function get_sort_state(svc)
+  if not (svc and svc.columns and #svc.columns > 0) then
+    return nil
+  end
+  if not sort_states[svc.id] then
+    local def = svc.default_sort
+    sort_states[svc.id] = {
+      id = (def and def.id) or svc.columns[1].id,
+      desc = (def and def.desc) == true,
+    }
+  end
+  return sort_states[svc.id]
+end
+
+local function target_panel_width()
+  local drawer_cfg = config.get().ui.drawer or {}
+  local narrow = drawer_cfg.width or 38
+  if profile_mode or not active_service then
+    return narrow
+  end
+  if zoom_mode == 'narrow' then
+    return narrow
+  end
+  local cols = vim.o.columns
+  if zoom_mode == 'full' then
+    return math.max(narrow, math.min(cols - 12, math.floor(cols * 0.84)))
+  end
+  if zoom_mode == 'wide' or active_columns_service() then
+    local ww = drawer_cfg.wide_width or 0.72
+    local computed = ww < 1 and math.floor(cols * ww) or ww
+    return math.max(math.min(88, cols - 16), math.min(cols - 12, computed))
+  end
+  return narrow
+end
+
+M.target_width = target_panel_width
+
+local function current_panel_width(picker)
+  local p = picker or active_picker or main_picker
+  if p and p.list and p.list.win and type(p.list.win.win) == 'number' and vim.api.nvim_win_is_valid(p.list.win.win) then
+    return vim.api.nvim_win_get_width(p.list.win.win)
+  end
+  return target_panel_width()
+end
+
+local function apply_panel_width(picker)
+  local p = picker or main_picker
+  if not picker_alive(p) then
+    return
+  end
+  local w = target_panel_width()
+  if p.layout and p.layout.root and p.layout.root.opts then
+    p.layout.root.opts.width = w
+  end
+  if p.layout and p.layout.opts and p.layout.opts.layout then
+    p.layout.opts.layout.width = w
+  end
+  if p.opts and p.opts.layout and p.opts.layout.layout then
+    p.opts.layout.layout.width = w
+  end
+  local root_win = p.layout and p.layout.root and p.layout.root.win
+  if type(root_win) == 'number' and vim.api.nvim_win_is_valid(root_win) then
+    local was_fix = vim.wo[root_win].winfixwidth
+    vim.wo[root_win].winfixwidth = false
+    pcall(vim.api.nvim_win_set_width, root_win, w)
+    vim.wo[root_win].winfixwidth = was_fix
+  end
+  if p.layout and p.layout.update then
+    pcall(function()
+      p.layout:update()
+    end)
+  end
+end
+
+local function build_winbar(override_title, picker)
+  local cur_w = current_panel_width(picker)
+  local tgt_w = target_panel_width()
+  local width = (zoom_mode == 'narrow') and cur_w or math.max(cur_w, tgt_w)
   if type(override_title) == 'string' and override_title ~= '' then
-    local max_len = math.max(14, (config.get().ui.drawer.width or 38) - 12)
+    local max_len = math.max(14, width - 12)
     local label = override_title
     if #label > max_len then
       local verb, rest = label:match('^(%S+%s+)(.+)$')
@@ -129,6 +226,28 @@ local function build_winbar(override_title)
     end
     return ('%%#AwsExplorerWinbar# 󰍉 %s %%=%%#AwsExplorerMeta#%s%%*'):format(label, count)
   end
+  local col_svc = active_columns_service()
+  if col_svc and width >= 64 then
+    local widths = table_picker.compute_widths(col_svc.columns, width - 2)
+    local ss = get_sort_state(col_svc)
+    local hdr_cols = vim.deepcopy(col_svc.columns)
+    local raw_name = ctx.display_name or ctx.profile or 'default'
+    local region = ctx.region or 'unset'
+    local badge = ''
+    if ctx.endpoint_url and ctx.endpoint_url ~= '' then
+      badge = ' ' .. icons.glyphs.local_badge
+    elseif ctx.read_only then
+      badge = ' 󰌾'
+    end
+    hdr_cols[1].label = ('%s %s (%s · %s%s)'):format(
+      col_svc.root_node().icon or icons.glyphs.aws,
+      col_svc.name,
+      raw_name,
+      region,
+      badge
+    )
+    return table_picker.format_header(hdr_cols, widths, ss)
+  end
   local badge = ''
   if ctx.endpoint_url and ctx.endpoint_url ~= '' then
     badge = ' %#AwsExplorerLocalBadge#' .. icons.glyphs.local_badge .. '%*'
@@ -140,7 +259,7 @@ local function build_winbar(override_title)
   local svc = active_service and services.get(active_service) or nil
   local left_icon = svc and (svc.root_node().icon or icons.glyphs.aws) or icons.glyphs.aws
   local left_text = svc and (svc.name .. ' · ' .. raw_name) or raw_name
-  local max_left = math.max(10, (config.get().ui.drawer.width or 38) - #region - 7)
+  local max_left = math.max(10, width - #region - 7)
   if #left_text > max_left then
     left_text = '…' .. left_text:sub(-(max_left - 1))
   end
@@ -154,15 +273,15 @@ local function build_winbar(override_title)
   )
 end
 
-local function picker_alive(p)
-  return p ~= nil and not p.closed
-end
-
 local function set_list_winbar(picker, override_title)
   if not (picker and picker.list and picker.list.win and vim.api.nvim_win_is_valid(picker.list.win.win)) then
     return
   end
-  vim.wo[picker.list.win.win].winbar = build_winbar(override_title)
+  local wb = build_winbar(override_title, picker)
+  vim.wo[picker.list.win.win].winbar = wb
+  if picker.list.win.opts and picker.list.win.opts.wo then
+    picker.list.win.opts.wo.winbar = wb
+  end
 end
 
 local function warm_search_index(picker, scope)
@@ -194,9 +313,34 @@ local function warm_search_index(picker, scope)
     end
     if picker_alive(picker) then
       set_list_winbar(picker, pick_session and pick_session.title or nil)
-      picker:find({ refresh = true })
+      if search_has_query then
+        picker:find({ refresh = true })
+      end
     end
   end)
+end
+
+local function attach_search_watcher(picker)
+  local ibuf = picker and picker.input and picker.input.win and picker.input.win.buf
+  if not (ibuf and vim.api.nvim_buf_is_valid(ibuf)) then
+    return
+  end
+  local grp = vim.api.nvim_create_augroup('AwsExplorerSearchWatch_' .. ibuf, { clear = true })
+  vim.api.nvim_create_autocmd({ 'TextChangedI', 'TextChanged' }, {
+    group = grp,
+    buffer = ibuf,
+    callback = function()
+      if not search_mode or not picker_alive(picker) then
+        return
+      end
+      local line = vim.api.nvim_buf_get_lines(ibuf, 0, 1, false)[1] or ''
+      local now_has = vim.trim(line) ~= ''
+      if now_has ~= search_has_query then
+        search_has_query = now_has
+        picker:find({ refresh = true })
+      end
+    end,
+  })
 end
 
 local function open_search(picker, override_title)
@@ -204,7 +348,7 @@ local function open_search(picker, override_title)
     return
   end
   local is_main = (picker == main_picker) and not profile_mode
-  if is_main then
+  if is_main and active_service == 's3' then
     services.load_defaults()
     local s3 = services.get('s3')
     local cur = picker:current()
@@ -223,16 +367,20 @@ local function open_search(picker, override_title)
       warm_search_index(picker, scope)
     end
   end
+  apply_panel_width(picker)
   if picker.layout and picker.layout:is_hidden('input') then
     picker:toggle('input', { enable = true, focus = true })
   else
     picker:focus('input')
   end
-  if is_main and search_index then
+  attach_search_watcher(picker)
+  apply_panel_width(picker)
+  if is_main and search_has_query and search_index then
     picker:find({ refresh = true })
   end
   vim.schedule(function()
     if picker_alive(picker) then
+      apply_panel_width(picker)
       local title = override_title
         or (profile_mode and 'PROFILES')
         or (pick_session and pick_session.title or nil)
@@ -250,35 +398,149 @@ local function close_search(picker, override_title)
   local is_main = (picker == main_picker) and not profile_mode
   if is_main then
     search_mode = false
+    search_has_query = false
   end
   if picker.input and picker.input.set then
     pcall(function()
       picker.input:set('', '')
     end)
   end
+  apply_panel_width(picker)
   if picker.layout and not picker.layout:is_hidden('input') then
     picker:toggle('input', { enable = false })
   end
+  apply_panel_width(picker)
   if is_main then
     picker:find({ refresh = true })
   end
   picker:focus('list')
   vim.schedule(function()
     if picker_alive(picker) then
+      apply_panel_width(picker)
       local title = override_title
         or (profile_mode and 'PROFILES')
         or (pick_session and pick_session.title or nil)
       set_list_winbar(picker, title)
+      if is_main then
+        picker:find({ refresh = true })
+      end
     end
   end)
 end
 
+local function focus_search_results(picker)
+  if not picker_alive(picker) then
+    return
+  end
+  pcall(vim.cmd, 'stopinsert')
+  if not search_has_query then
+    close_search(picker)
+    return
+  end
+  picker:focus('list')
+end
+
 local function tag_panel_buffers(picker)
-  for _, part in ipairs({ picker.list, picker.input }) do
+  for _, part in ipairs({ picker.list, picker.input, picker.preview }) do
     if part and part.win and part.win.buf and vim.api.nvim_buf_is_valid(part.win.buf) then
       vim.b[part.win.buf].panel_zone = 'right'
       vim.b[part.win.buf].panel_type = 'aws'
     end
+  end
+end
+
+local function style_preview_win(picker)
+  local pw = picker and picker.preview and picker.preview.win
+  if not (pw and type(pw.win) == 'number' and vim.api.nvim_win_is_valid(pw.win)) then
+    return
+  end
+  vim.wo[pw.win].wrap = true
+  vim.wo[pw.win].linebreak = true
+  vim.wo[pw.win].number = false
+  vim.wo[pw.win].relativenumber = false
+  vim.wo[pw.win].signcolumn = 'no'
+  vim.wo[pw.win].cursorline = true
+end
+
+local function sync_preview_nav(picker)
+  local p = picker or main_picker
+  if not picker_alive(p) then
+    return
+  end
+  local lbuf = p.list and p.list.win and p.list.win.buf
+  local prev_visible = p.layout and not p.layout:is_hidden('preview')
+  if lbuf and vim.api.nvim_buf_is_valid(lbuf) then
+    if prev_visible then
+      vim.keymap.set('n', '<C-j>', function()
+        local pw = p.preview and p.preview.win
+        if pw and type(pw.win) == 'number' and vim.api.nvim_win_is_valid(pw.win) then
+          vim.api.nvim_set_current_win(pw.win)
+        end
+      end, { buffer = lbuf, silent = true, nowait = true, desc = 'Focus Preview Pane' })
+    else
+      pcall(vim.keymap.del, 'n', '<C-j>', { buffer = lbuf })
+    end
+  end
+  local pbuf = p.preview and p.preview.win and p.preview.win.buf
+  if prev_visible and pbuf and vim.api.nvim_buf_is_valid(pbuf) then
+    vim.keymap.set('n', '<C-k>', function()
+      local lw = p.list and p.list.win
+      if lw and type(lw.win) == 'number' and vim.api.nvim_win_is_valid(lw.win) then
+        vim.api.nvim_set_current_win(lw.win)
+      end
+    end, { buffer = pbuf, silent = true, nowait = true, desc = 'Return to Explorer List' })
+    local function hide_preview()
+      preview_pref = false
+      if p.layout and not p.layout:is_hidden('preview') then
+        apply_panel_width(p)
+        p:toggle('preview', { enable = false })
+        apply_panel_width(p)
+        sync_preview_nav(p)
+      end
+      local lw = p.list and p.list.win
+      if lw and type(lw.win) == 'number' and vim.api.nvim_win_is_valid(lw.win) then
+        vim.api.nvim_set_current_win(lw.win)
+      end
+    end
+    vim.keymap.set('n', 'p', hide_preview, { buffer = pbuf, silent = true, nowait = true, desc = 'Hide Preview' })
+    vim.keymap.set('n', 'q', hide_preview, { buffer = pbuf, silent = true, nowait = true, desc = 'Hide Preview' })
+    style_preview_win(p)
+  end
+end
+
+local function sync_preview_visibility(picker)
+  local p = picker or main_picker
+  if not (picker_alive(p) and p.layout) then
+    return
+  end
+  local svc = (not profile_mode and active_service) and services.get(active_service) or nil
+  local want = svc ~= nil
+    and svc.preview_in_pane ~= nil
+    and (preview_pref == true or (preview_pref == nil and svc.default_preview == true))
+  local is_hidden = p.layout:is_hidden('preview')
+  if want and is_hidden then
+    apply_panel_width(p)
+    p:toggle('preview', { enable = true })
+    tag_panel_buffers(p)
+    apply_panel_width(p)
+  elseif not want and not is_hidden then
+    apply_panel_width(p)
+    p:toggle('preview', { enable = false })
+    apply_panel_width(p)
+  end
+  sync_preview_nav(p)
+  if want then
+    vim.schedule(function()
+      if picker_alive(p) and p.layout and not p.layout:is_hidden('preview') then
+        tag_panel_buffers(p)
+        apply_panel_width(p)
+        sync_preview_nav(p)
+        set_list_winbar(p, pick_session and pick_session.title or nil)
+        pcall(function()
+          p:show_preview()
+        end)
+      end
+    end)
   end
 end
 
@@ -317,6 +579,7 @@ local function apply_picker_chrome(picker)
   if not picker_alive(picker) then
     return
   end
+  apply_panel_width(picker)
   local override = profile_mode and 'PROFILES' or (pick_session and pick_session.title or nil)
   local title = override or build_title()
   pcall(function()
@@ -355,6 +618,9 @@ function M.editing_window()
       end
       if p.input and p.input.win and p.input.win.win then
         skip[p.input.win.win] = true
+      end
+      if p.preview and p.preview.win and p.preview.win.win then
+        skip[p.preview.win.win] = true
       end
     end
   end
@@ -414,6 +680,7 @@ function M.clear_all_cache()
   search_truncated = false
   search_loading = false
   search_mode = false
+  search_has_query = false
 end
 
 refresh_picker_view = function(picker, focus_node_id)
@@ -597,7 +864,13 @@ function M.build_items()
       return
     end
 
-    for _, child in ipairs(children) do
+    local sorted_children = children
+    local col_svc = active_columns_service()
+    if col_svc and node.service == col_svc.id then
+      sorted_children = table_picker.sort_rows(children, col_svc.columns, get_sort_state(col_svc), col_svc.pin_top)
+    end
+
+    for _, child in ipairs(sorted_children) do
       append(child, depth + 1, node.id)
     end
   end
@@ -699,17 +972,105 @@ function M.build_items()
     return items
   end
 
-  for _, child in ipairs(children) do
+  local top_children = children
+  local col_svc = active_columns_service()
+  if col_svc and col_svc.id == active_service then
+    top_children = table_picker.sort_rows(children, col_svc.columns, get_sort_state(col_svc), col_svc.pin_top)
+  end
+
+  for _, child in ipairs(top_children) do
     append(child, 0, root.id)
   end
 
   return items
 end
 
+local function truncate_display(str, max_w)
+  str = tostring(str or '')
+  if max_w <= 0 then
+    return ''
+  end
+  if vim.fn.strdisplaywidth(str) <= max_w then
+    return str
+  end
+  if max_w == 1 then
+    return '…'
+  end
+  local out, w = {}, 0
+  for i = 0, vim.fn.strchars(str) - 1 do
+    local ch = vim.fn.strcharpart(str, i, 1)
+    local cw = vim.fn.strdisplaywidth(ch)
+    if w + cw > max_w - 1 then
+      break
+    end
+    table.insert(out, ch)
+    w = w + cw
+  end
+  table.insert(out, '…')
+  return table.concat(out)
+end
+
+local function pad_display(str, width, align)
+  local clipped = truncate_display(str, width)
+  local pad = math.max(0, width - vim.fn.strdisplaywidth(clipped))
+  if align == 'right' then
+    return string.rep(' ', pad) .. clipped
+  end
+  return clipped .. string.rep(' ', pad)
+end
+
 local function format_tree_item(item)
   local node = item.node
   local ret = {}
   local indent = string.rep('  ', item.depth or 0)
+  local col_svc = active_columns_service()
+  local cur_w = current_panel_width()
+  local width = (zoom_mode == 'narrow') and cur_w or math.max(cur_w, target_panel_width())
+  local use_cols = col_svc and node.service == col_svc.id and width >= 64
+    and node.kind ~= 'loading' and node.kind ~= 'error' and node.kind ~= 'empty'
+
+  if use_cols then
+    local widths = table_picker.compute_widths(col_svc.columns, width - 2)
+    local used_w = 0
+    if indent ~= '' then
+      table.insert(ret, { indent, 'SnacksPickerTree' })
+      used_w = used_w + vim.fn.strdisplaywidth(indent)
+    end
+    if node.expandable then
+      local is_open = expanded[node.id] or profiles_ui.is_expanded(node.id) or item.search_open
+      local chev = (is_open and icons.glyphs.expanded or icons.glyphs.collapsed) .. ' '
+      table.insert(ret, { chev, 'AwsExplorerChevron' })
+      used_w = used_w + vim.fn.strdisplaywidth(chev)
+    else
+      table.insert(ret, { '  ', 'SnacksPickerTree' })
+      used_w = used_w + 2
+    end
+    if node.icon and node.icon ~= '' then
+      local icon = node.icon
+      if node.kind == 'prefix' and (expanded[node.id] or item.search_open) then
+        icon = icons.glyphs.folder_open
+      end
+      local ip = icon .. ' '
+      table.insert(ret, { ip, node.icon_hl or 'AwsExplorerFile' })
+      used_w = used_w + vim.fn.strdisplaywidth(ip)
+    end
+    local name_w = math.max(8, widths[1] - used_w)
+    table.insert(ret, { pad_display(node.label or node.name or '', name_w, 'left'), node.hl or 'AwsExplorerFile' })
+
+    for i = 2, #col_svc.columns do
+      local col = col_svc.columns[i]
+      local val, hl = '', col.hl or 'AwsExplorerMeta'
+      if col.format then
+        val, hl = col.format(node)
+      else
+        val = node[col.id]
+      end
+      table.insert(ret, { '  ', 'Normal' })
+      table.insert(ret, { pad_display(val or '', widths[i], col.align), hl or col.hl or 'AwsExplorerMeta' })
+    end
+    return ret
+  end
+
   if indent ~= '' then
     table.insert(ret, { indent, 'SnacksPickerTree' })
   end
@@ -869,6 +1230,69 @@ local function sync_mode_keymaps(picker)
         dispatch_service(km.fn)(p)
       end)
     end
+    if svc and type(svc.columns) == 'table' and #svc.columns > 0 then
+      local function set_col_sort(col_id)
+        local ss = get_sort_state(svc)
+        if ss.id == col_id then
+          ss.desc = not ss.desc
+        else
+          local col_def
+          for _, c in ipairs(svc.columns) do
+            if c.id == col_id then
+              col_def = c
+              break
+            end
+          end
+          ss.id = col_id
+          ss.desc = col_def and col_def.default_desc == true or false
+        end
+        apply_picker_chrome(p)
+        refresh_picker_view(p)
+      end
+
+      for i, col in ipairs(svc.columns) do
+        if i <= 9 then
+          bind(tostring(i), 'Sort by ' .. (col.label or col.id), function()
+            set_col_sort(col.id)
+          end)
+        end
+      end
+      bind('S', 'Sort by column', function()
+        local ss = get_sort_state(svc)
+        local choices = {}
+        for i, col in ipairs(svc.columns) do
+          local arrow = ''
+          if ss.id == col.id then
+            arrow = ss.desc and ' (currently ↓, flip to ↑)' or ' (currently ↑, flip to ↓)'
+          end
+          table.insert(choices, {
+            id = col.id,
+            label = ('[%d] %s%s'):format(i, col.label or col.id, arrow),
+          })
+        end
+        vim.ui.select(choices, {
+          prompt = 'Sort by column',
+          format_item = function(it)
+            return it.label
+          end,
+        }, function(choice)
+          if choice then
+            set_col_sort(choice.id)
+          end
+        end)
+      end)
+      bind('z', 'Toggle panel width (wide / full / narrow)', function()
+        if zoom_mode == nil or zoom_mode == 'wide' then
+          zoom_mode = 'full'
+        elseif zoom_mode == 'full' then
+          zoom_mode = 'narrow'
+        else
+          zoom_mode = 'wide'
+        end
+        apply_picker_chrome(p)
+        refresh_picker_view(p)
+      end)
+    end
   end
 end
 
@@ -891,6 +1315,7 @@ function M.enter_service(service_id, picker)
   expanded[root.id] = true
   if picker_alive(p) then
     sync_mode_keymaps(p)
+    sync_preview_visibility(p)
     apply_picker_chrome(p)
     if cache[root.id] then
       refresh_picker_view(p)
@@ -910,6 +1335,7 @@ function M.leave_service(picker)
   local p = picker or main_picker
   if picker_alive(p) then
     sync_mode_keymaps(p)
+    sync_preview_visibility(p)
     apply_picker_chrome(p)
     refresh_picker_view(p, prev and (prev .. '::root') or nil)
   end
@@ -919,6 +1345,11 @@ M.actions = {}
 
 function M.actions.refresh_all(picker)
   M.clear_all_cache()
+  for _, svc in ipairs(services.all()) do
+    if svc.clear_preview_cache then
+      svc.clear_preview_cache()
+    end
+  end
   local p = picker or active_picker or main_picker
   if picker_alive(p) then
     apply_picker_chrome(p)
@@ -946,6 +1377,7 @@ function M.actions.switch_profile(picker)
   pick_session = nil
   search_mode = false
   sync_mode_keymaps(p)
+  sync_preview_visibility(p)
   apply_picker_chrome(p)
   if profile_mode then
     profiles_ui.on_open(function(fid)
@@ -1125,7 +1557,7 @@ function M.help_lines()
     ' l / <M-l> / <CR> / o   Expand/collapse node or open primary view',
     ' h / <M-h>              Collapse / parent / back to Services Home',
     ' x                      Service Action Palette (fuzzy menu)',
-    ' p / K                  Preview / Inspect metadata',
+    ' p / K                  Toggle bottom preview / Inspect metadata',
   }
   if svc and svc.edit then
     table.insert(lines, ' e                      Edit in buffer (:w to save)')
@@ -1138,6 +1570,14 @@ function M.help_lines()
   end
   for _, km in ipairs((svc and svc.keymaps) or {}) do
     table.insert(lines, string.format(' %-22s %s', km.key, km.desc or km.fn))
+  end
+  if svc and type(svc.columns) == 'table' and #svc.columns > 0 then
+    local labels = {}
+    for i, c in ipairs(svc.columns) do
+      table.insert(labels, ('%d:%s'):format(i, c.label or c.id))
+    end
+    table.insert(lines, ' 1-' .. tostring(#svc.columns) .. ' / S                Sort columns (' .. table.concat(labels, ', ') .. ')')
+    table.insert(lines, ' z                      Cycle panel width (wide / full / narrow)')
   end
   vim.list_extend(lines, {
     ' / / i                  Fuzzy search loaded tree',
@@ -1308,6 +1748,12 @@ function M.open(service_id)
   end
 
   local function refresh_node(picker)
+    if active_service then
+      local svc = services.get(active_service)
+      if svc and svc.clear_preview_cache then
+        svc.clear_preview_cache()
+      end
+    end
     local item = picker:current()
     local node = item and item.node
     if not node then
@@ -1331,12 +1777,27 @@ function M.open(service_id)
       if profile_mode then
         return profiles_ui.build_items()
       end
-      if search_mode and search_index then
+      if search_mode and search_has_query and search_index then
         return search_index
       end
       return M.build_items()
     end,
     format = format_tree_item,
+    preview = function(ctx)
+      local p = ctx.picker
+      if not p or (p.layout and p.layout:is_hidden('preview')) then
+        return
+      end
+      local node = ctx.item and ctx.item.node
+      local svc = node and node.service and services.get(node.service) or nil
+      if svc and svc.preview_in_pane then
+        svc.preview_in_pane(node, ctx, M)
+        return
+      end
+      ctx.preview:reset()
+      ctx.preview:set_title('Preview')
+      ctx.preview:set_lines({ 'No preview available' })
+    end,
     layout = sidebar_layout(),
     focus = 'list',
     auto_close = false,
@@ -1347,9 +1808,11 @@ function M.open(service_id)
       active_picker = picker
       tag_panel_buffers(picker)
       sync_mode_keymaps(picker)
+      sync_preview_visibility(picker)
       apply_picker_chrome(picker)
       vim.schedule(function()
         sync_mode_keymaps(picker)
+        sync_preview_visibility(picker)
         apply_picker_chrome(picker)
       end)
       if need_initial_fetch and active_service then
@@ -1375,6 +1838,9 @@ function M.open(service_id)
       aws_search = function(picker)
         open_search(picker)
       end,
+      aws_focus_search_list = function(picker)
+        focus_search_results(picker)
+      end,
       aws_close_search = function(picker)
         close_search(picker)
       end,
@@ -1385,6 +1851,10 @@ function M.open(service_id)
         toggle_or_open(picker, true)
       end,
       aws_close_or_cancel = function(picker)
+        if search_mode then
+          close_search(picker)
+          return
+        end
         if profile_mode then
           profile_mode = false
           sync_mode_keymaps(picker)
@@ -1420,7 +1890,36 @@ function M.open(service_id)
         M.actions.palette(picker)
       end,
       aws_collapse = collapse_or_parent,
-      aws_preview = dispatch_service('preview'),
+      aws_toggle_preview = function(picker)
+        if profile_mode or not active_service then
+          return
+        end
+        local svc = services.get(active_service)
+        if not (svc and svc.preview_in_pane) then
+          dispatch_service('preview')(picker)
+          return
+        end
+        apply_panel_width(picker)
+        local will_show = picker.layout and picker.layout:is_hidden('preview')
+        preview_pref = will_show == true
+        picker:toggle('preview')
+        tag_panel_buffers(picker)
+        apply_panel_width(picker)
+        sync_preview_nav(picker)
+        vim.schedule(function()
+          if picker_alive(picker) then
+            tag_panel_buffers(picker)
+            apply_panel_width(picker)
+            sync_preview_nav(picker)
+            set_list_winbar(picker, pick_session and pick_session.title or nil)
+            if picker.layout and not picker.layout:is_hidden('preview') then
+              pcall(function()
+                picker:show_preview()
+              end)
+            end
+          end
+        end)
+      end,
       aws_edit = dispatch_service('edit'),
       aws_inspect = function(picker)
         if profile_mode then
@@ -1472,12 +1971,20 @@ function M.open(service_id)
     win = {
       input = {
         keys = {
-          ['<Esc>'] = { 'aws_close_search', mode = { 'i', 'n' } },
+          ['<Esc>'] = { 'aws_focus_search_list', mode = { 'i', 'n' } },
           ['<M-j>'] = { 'list_down', mode = { 'i', 'n' } },
           ['<M-k>'] = { 'list_up', mode = { 'i', 'n' } },
           ['<M-l>'] = { 'aws_toggle', mode = { 'i', 'n' } },
           ['<M-h>'] = { 'aws_collapse', mode = { 'i', 'n' } },
           ['<CR>'] = { 'aws_cr', mode = { 'i', 'n' } },
+        },
+      },
+      preview = {
+        keys = {
+          ['<C-j>'] = false,
+          ['<C-k>'] = false,
+          ['<C-h>'] = false,
+          ['<C-l>'] = false,
         },
       },
       list = {
@@ -1496,7 +2003,9 @@ function M.open(service_id)
           ['<M-j>'] = 'list_down',
           ['<M-k>'] = 'list_up',
           ['x'] = 'aws_palette',
-          ['p'] = 'aws_preview',
+          ['p'] = 'aws_toggle_preview',
+          ['<C-d>'] = 'preview_scroll_down',
+          ['<C-u>'] = 'preview_scroll_up',
           ['e'] = 'aws_edit',
           ['K'] = 'aws_inspect',
           ['a'] = 'aws_create',
@@ -1689,7 +2198,15 @@ function M.pick_local(opts)
             ['<M-h>'] = { 'explorer_close', mode = { 'i', 'n' } },
           },
         },
-        list = {
+        preview = {
+        keys = {
+          ['<C-j>'] = false,
+          ['<C-k>'] = false,
+          ['<C-h>'] = false,
+          ['<C-l>'] = false,
+        },
+      },
+      list = {
           wo = {
             winbar = build_winbar(opts.title),
           },
@@ -1738,6 +2255,9 @@ function M.reset()
   profile_mode = false
   active_service = nil
   bound_mode_keys = {}
+  sort_states = {}
+  zoom_mode = nil
+  preview_pref = nil
   profiles_ui.reset()
   expanded = {}
   cache = {}
@@ -1748,6 +2268,7 @@ function M.reset()
   search_truncated = false
   search_loading = false
   search_mode = false
+  search_has_query = false
 end
 
 return M

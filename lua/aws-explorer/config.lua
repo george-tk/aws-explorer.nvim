@@ -38,12 +38,14 @@ M.defaults = {
     drawer = {
       position = 'right',
       width = 38,
+      wide_width = 0.72,
     },
   },
   s3 = {
-    page_size = 100,
+    page_size = 1000,
     download_dir = nil,
     max_edit_bytes = 5 * 1024 * 1024,
+    max_preview_bytes = 128 * 1024,
   },
   sqs = {
     max_messages = 10,

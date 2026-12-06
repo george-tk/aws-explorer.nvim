@@ -164,6 +164,16 @@ T['pick_s3_destination switches main sidebar in-place with zero close/reopen fli
     assert(not p.layout:is_hidden('input'), 'aws_search should reveal bottom search input')
     p:action('aws_close_search')
     assert(p.layout:is_hidden('input'), 'aws_close_search should hide search input again')
+
+    vim.wait(100)
+    assert(not p.layout:is_hidden('preview'), 'S3 should open with bottom preview ON by default')
+    assert(vim.api.nvim_win_is_valid(drawer.editing_window()), 'editing_window() must skip preview pane')
+    p:action('aws_toggle_preview')
+    vim.wait(100)
+    assert(p.layout:is_hidden('preview'), 'p should hide bottom preview pane')
+    p:action('aws_toggle_preview')
+    vim.wait(100)
+    assert(not p.layout:is_hidden('preview'), 'p again should restore bottom preview pane')
   end)
 end
 

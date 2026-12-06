@@ -11,11 +11,15 @@ local M = {
   id = 'sqs',
   name = 'SQS',
   keymaps = {
-    { key = 's', desc = 'Send message (last/new JSON)', fn = 'send_message', mutating = true },
+    { key = 's', desc = 'Send message (or edit & send selected)', fn = 'send_message', mutating = true },
+    { key = 't', desc = 'Save message/history as Template', fn = 'save_template' },
+    { key = 'n', desc = 'Rename Template', fn = 'rename_template' },
     { key = 'M', desc = 'Queue metrics (CloudWatch)', fn = 'metrics' },
     { key = 'd', desc = 'DLQ redrive (start / check)', fn = 'redrive', mutating = true },
     { key = 'g', desc = 'Go to linked DLQ', fn = 'jump_dlq' },
   },
+  default_sort = { id = 'timestamp', desc = true },
+  default_preview = true,
 }
 
 local MAX_HISTORY_ENTRY_BYTES = 64 * 1024
@@ -98,6 +102,30 @@ local function pretty_json(val)
   return out
 end
 
+local function body_size_bytes(body)
+  if type(body) == 'string' then
+    return #body
+  end
+  local ok_e, enc = pcall(vim.json.encode, body or '')
+  return ok_e and #enc or 0
+end
+
+local function body_size_str(body)
+  return icons.format_bytes(body_size_bytes(body))
+end
+
+local function format_body_preview(body)
+  if type(body) == 'table' then
+    return pretty_json(body), 'json'
+  end
+  local str = tostring(body or '')
+  local ok_j, decoded = pcall(vim.json.decode, str)
+  if ok_j and type(decoded) == 'table' then
+    return pretty_json(decoded), 'json'
+  end
+  return vim.split(str, '\n', { plain = true }), 'text'
+end
+
 ---@param url string
 ---@return string
 function M.queue_name_from_url(url)
@@ -106,8 +134,9 @@ function M.queue_name_from_url(url)
 end
 
 ---@param attrs table|nil
+---@param dlq_count? integer
 ---@return string
-function M.format_queue_meta(attrs)
+function M.format_queue_meta(attrs, dlq_count)
   if type(attrs) ~= 'table' then
     return ''
   end
@@ -119,8 +148,8 @@ function M.format_queue_meta(attrs)
   else
     table.insert(parts, tostring(vis))
   end
-  if attrs.RedrivePolicy and attrs.RedrivePolicy ~= '' then
-    table.insert(parts, '→DLQ')
+  if type(dlq_count) == 'number' and dlq_count > 0 then
+    table.insert(parts, 'DLQ:' .. tostring(dlq_count))
   end
   return table.concat(parts, ' ')
 end
@@ -151,6 +180,83 @@ function M.parse_dlq(attrs)
   local arn = rp.deadLetterTargetArn
   local name = arn:match(':([^:]+)$')
   return arn, name
+end
+
+-------------------------------------------------------------------------------
+-- Multi-Column Table Definitions (Adaptive Right Panel)
+-------------------------------------------------------------------------------
+
+M.columns = {
+  {
+    id = 'name',
+    label = 'Name',
+    sort_key = function(node)
+      return node.label or node.name or ''
+    end,
+  },
+  {
+    id = 'timestamp',
+    label = 'Timestamp',
+    width = 19,
+    default_desc = true,
+    sort_key = function(node)
+      return node.timestamp or ''
+    end,
+    format = function(node)
+      if node.timestamp and node.timestamp ~= '' then
+        return node.timestamp, 'AwsExplorerMeta'
+      end
+      return '—', 'Comment'
+    end,
+  },
+  {
+    id = 'details',
+    label = 'Details',
+    width = 14,
+    sort_key = function(node)
+      return node.details or node.meta or ''
+    end,
+    format = function(node)
+      if node.details and node.details ~= '' then
+        return node.details, node.details_hl or 'AwsExplorerMeta'
+      end
+      if node.meta and node.meta ~= '' then
+        return node.meta, node.meta_hl or 'AwsExplorerMeta'
+      end
+      return '—', 'Comment'
+    end,
+  },
+  {
+    id = 'size',
+    label = 'Size',
+    width = 9,
+    align = 'right',
+    default_desc = true,
+    sort_key = function(node)
+      return type(node.size) == 'number' and node.size or -1
+    end,
+    format = function(node)
+      if type(node.size) == 'number' then
+        return icons.format_bytes(node.size), 'AwsExplorerMeta'
+      end
+      return '—', 'Comment'
+    end,
+  },
+}
+
+function M.pin_top(node)
+  if node.kind == 'queue' then
+    return 1
+  elseif node.kind == 'queue_messages' then
+    return 1
+  elseif node.kind == 'queue_history' then
+    return 2
+  elseif node.kind == 'queue_templates' then
+    return 3
+  elseif node.kind == 'sqs_message' or node.kind == 'sqs_history_item' or node.kind == 'sqs_template_item' then
+    return 4
+  end
+  return 5
 end
 
 -------------------------------------------------------------------------------
@@ -202,8 +308,6 @@ local function save_store(store)
   return true
 end
 
---- Normalize a scope bucket into { history = {...}, templates = {...} },
---- automatically migrating any legacy array entries (moving pinned ones to templates).
 local function get_bucket(store, key)
   local raw = store[key]
   if type(raw) ~= 'table' then
@@ -216,7 +320,6 @@ local function get_bucket(store, key)
     raw.templates = type(raw.templates) == 'table' and raw.templates or {}
     return raw
   end
-  -- Legacy array migration
   local hist, tmpls = {}, {}
   for _, entry in ipairs(raw) do
     if entry.pinned then
@@ -239,36 +342,22 @@ local function get_bucket(store, key)
   return migrated
 end
 
----@param queue_name string
----@param ctx? table
----@return table[]
 function M.history.list(queue_name, ctx)
   local store = load_store()
-  local bucket = get_bucket(store, M.history.scope_key(queue_name, ctx))
-  return bucket.history
+  return get_bucket(store, M.history.scope_key(queue_name, ctx)).history
 end
 
----@param queue_name string
----@param ctx? table
----@return table|nil
 function M.history.latest(queue_name, ctx)
   return M.history.list(queue_name, ctx)[1]
 end
 
----@param queue_name string
----@param payload table
----@param ctx? table
----@param message_id? string
----@return boolean
 function M.history.record(queue_name, payload, ctx, message_id)
   local ok_enc, sig = pcall(vim.json.encode, payload)
   if not ok_enc or #sig > MAX_HISTORY_ENTRY_BYTES then
     return false
   end
   local store = load_store()
-  local key = M.history.scope_key(queue_name, ctx)
-  local bucket = get_bucket(store, key)
-
+  local bucket = get_bucket(store, M.history.scope_key(queue_name, ctx))
   local kept = {}
   for _, entry in ipairs(bucket.history) do
     local ok_e, esig = pcall(vim.json.encode, entry.payload)
@@ -276,7 +365,6 @@ function M.history.record(queue_name, payload, ctx, message_id)
       table.insert(kept, entry)
     end
   end
-
   local now = os.time()
   table.insert(kept, 1, {
     id = tostring(now) .. '-' .. tostring(math.random(1000, 9999)),
@@ -285,19 +373,14 @@ function M.history.record(queue_name, payload, ctx, message_id)
     message_id = message_id,
     payload = payload,
   })
-
   local limit = (config.get().sqs and config.get().sqs.history_limit) or 25
   while #kept > limit do
     table.remove(kept)
   end
-
   bucket.history = kept
   return save_store(store)
 end
 
----@param queue_name string
----@param entry_id string
----@param ctx? table
 function M.history.remove(queue_name, entry_id, ctx)
   local store = load_store()
   local bucket = get_bucket(store, M.history.scope_key(queue_name, ctx))
@@ -311,29 +394,17 @@ function M.history.remove(queue_name, entry_id, ctx)
   save_store(store)
 end
 
----@param queue_name string
----@param ctx? table
 function M.history.clear(queue_name, ctx)
   local store = load_store()
-  local bucket = get_bucket(store, M.history.scope_key(queue_name, ctx))
-  bucket.history = {}
+  get_bucket(store, M.history.scope_key(queue_name, ctx)).history = {}
   save_store(store)
 end
 
----@param queue_name string
----@param ctx? table
----@return table[]
 function M.templates.list(queue_name, ctx)
   local store = load_store()
-  local bucket = get_bucket(store, M.history.scope_key(queue_name, ctx))
-  return bucket.templates
+  return get_bucket(store, M.history.scope_key(queue_name, ctx)).templates
 end
 
----@param queue_name string
----@param name string
----@param payload table
----@param ctx? table
----@return boolean
 function M.templates.save(queue_name, name, payload, ctx)
   local ok_enc, sig = pcall(vim.json.encode, payload)
   if not ok_enc or #sig > MAX_HISTORY_ENTRY_BYTES then
@@ -357,10 +428,6 @@ function M.templates.save(queue_name, name, payload, ctx)
   return save_store(store)
 end
 
----@param queue_name string
----@param tmpl_id string
----@param new_name string
----@param ctx? table
 function M.templates.rename(queue_name, tmpl_id, new_name, ctx)
   local store = load_store()
   local bucket = get_bucket(store, M.history.scope_key(queue_name, ctx))
@@ -373,9 +440,6 @@ function M.templates.rename(queue_name, tmpl_id, new_name, ctx)
   save_store(store)
 end
 
----@param queue_name string
----@param tmpl_id string
----@param ctx? table
 function M.templates.remove(queue_name, tmpl_id, ctx)
   local store = load_store()
   local bucket = get_bucket(store, M.history.scope_key(queue_name, ctx))
@@ -389,96 +453,41 @@ function M.templates.remove(queue_name, tmpl_id, ctx)
   save_store(store)
 end
 
----@param queue_name string
----@param ctx? table
 function M.templates.clear(queue_name, ctx)
   local store = load_store()
-  local bucket = get_bucket(store, M.history.scope_key(queue_name, ctx))
-  bucket.templates = {}
+  get_bucket(store, M.history.scope_key(queue_name, ctx)).templates = {}
   save_store(store)
 end
 
 -------------------------------------------------------------------------------
--- Minimalist 2-Column Picker Item Formatters (Timestamp + Identifier)
+-- Item Formatters (retained for pure-Lua formatting & tests)
 -------------------------------------------------------------------------------
 
-local function body_size_str(body)
-  if type(body) == 'string' then
-    return icons.format_bytes(#body)
-  end
-  local ok_e, enc = pcall(vim.json.encode, body or '')
-  return ok_e and icons.format_bytes(#enc) or ''
-end
-
----@param msg table
----@return string text
----@return table[] chunks
 function M.format_message_item(msg)
   local attrs = msg.Attributes or {}
   local sent_ms = tonumber(attrs.SentTimestamp)
   local ts = sent_ms and os.date('%Y-%m-%d %H:%M:%S', math.floor(sent_ms / 1000)) or 'unknown            '
   local id = tostring(msg.MessageId or '')
-  local chunks = {
-    { ts .. '  ', 'AwsExplorerMeta' },
-    { id, 'Normal' },
-  }
-  return ts .. ' ' .. id, chunks
+  return ts .. ' ' .. id, { { ts .. '  ', 'AwsExplorerMeta' }, { id, 'Normal' } }
 end
 
----@param entry table
----@return string text
----@return table[] chunks
 function M.format_history_item(entry)
   local p = entry.payload or {}
   local ts = tostring(entry.ts or 'unknown            ')
   local ident = (entry.message_id and entry.message_id ~= '') and entry.message_id or body_size_str(p.body)
-  local chunks = {
-    { ts .. '  ', 'AwsExplorerMeta' },
-    { ident, 'Normal' },
-  }
-  return ts .. ' ' .. ident, chunks
+  return ts .. ' ' .. ident, { { ts .. '  ', 'AwsExplorerMeta' }, { ident, 'Normal' } }
 end
 
----@param tmpl table
----@return string text
----@return table[] chunks
 function M.format_template_item(tmpl)
   local ts = tostring(tmpl.ts or 'unknown            ')
   local name = tostring(tmpl.name or 'unnamed')
-  local chunks = {
-    { ts .. '  ', 'AwsExplorerMeta' },
-    { name, 'Normal' },
-  }
-  return ts .. ' ' .. name, chunks
-end
-
-local function sqs_picker_layout()
-  return {
-    layout = {
-      box = 'horizontal',
-      width = 0.88,
-      min_width = 100,
-      height = 0.82,
-      {
-        box = 'vertical',
-        width = 0.56,
-        border = 'rounded',
-        title = '{title} {live} {flags}',
-        title_pos = 'center',
-        { win = 'input', height = 1, border = 'bottom' },
-        { win = 'list', border = 'none' },
-      },
-      { win = 'preview', title = '{preview}', width = 0.44, border = 'rounded' },
-    },
-  }
+  return ts .. ' ' .. name, { { ts .. '  ', 'AwsExplorerMeta' }, { name, 'Normal' } }
 end
 
 -------------------------------------------------------------------------------
 -- Send Payload Parsing & CLI Arg Construction
 -------------------------------------------------------------------------------
 
----@param is_fifo boolean
----@return table
 function M.default_send_payload(is_fifo)
   local payload = {
     body = {
@@ -494,10 +503,6 @@ function M.default_send_payload(is_fifo)
   return payload
 end
 
----@param raw_text string
----@param is_fifo boolean
----@return table|nil parsed
----@return string|nil err
 function M.parse_send_payload(raw_text, is_fifo)
   local ok, decoded = pcall(vim.json.decode, raw_text)
   if not ok or type(decoded) ~= 'table' then
@@ -506,7 +511,6 @@ function M.parse_send_payload(raw_text, is_fifo)
   if decoded.body == nil then
     return nil, 'Payload must contain a "body" field'
   end
-
   local body_str
   if type(decoded.body) == 'string' then
     body_str = decoded.body
@@ -517,16 +521,13 @@ function M.parse_send_payload(raw_text, is_fifo)
     end
     body_str = enc
   end
-
   if is_fifo and (type(decoded.message_group_id) ~= 'string' or vim.trim(decoded.message_group_id) == '') then
     return nil, 'FIFO queues require a non-empty "message_group_id"'
   end
-
   local delay = tonumber(decoded.delay_seconds)
   if delay and (delay < 0 or delay > 900) then
     return nil, '"delay_seconds" must be between 0 and 900'
   end
-
   return {
     raw = decoded,
     body_str = body_str,
@@ -546,18 +547,8 @@ function M.parse_send_payload(raw_text, is_fifo)
   }, nil
 end
 
----@param queue_url string
----@param parsed table
----@return string[]
 function M.build_send_args(queue_url, parsed)
-  local args = {
-    'sqs',
-    'send-message',
-    '--queue-url',
-    queue_url,
-    '--message-body',
-    parsed.body_str,
-  }
+  local args = { 'sqs', 'send-message', '--queue-url', queue_url, '--message-body', parsed.body_str }
   if parsed.delay_seconds then
     vim.list_extend(args, { '--delay-seconds', tostring(parsed.delay_seconds) })
   end
@@ -608,8 +599,9 @@ local function make_queue_node(url)
     dlq_name = nil,
     icon = is_fifo and icons.glyphs.queue_fifo or icons.glyphs.queue,
     icon_hl = is_fifo and 'AwsExplorerIconConfig' or 'AwsExplorerBucket',
-    hl = 'AwsExplorerFile',
+    hl = 'AwsExplorerBucket',
     meta = '',
+    details = '',
     expandable = true,
   }
 end
@@ -629,9 +621,10 @@ local function make_queue_children(qnode)
       queue_name = qnode.name,
       icon = icons.glyphs.messages,
       icon_hl = 'AwsExplorerIconCode',
-      hl = 'AwsExplorerFile',
+      hl = 'AwsExplorerFolder',
       meta = format_msg_count(qnode.attrs),
-      expandable = false,
+      details = format_msg_count(qnode.attrs),
+      expandable = true,
     },
     {
       id = qnode.id .. '::history',
@@ -644,9 +637,10 @@ local function make_queue_children(qnode)
       queue_name = qnode.name,
       icon = icons.glyphs.history,
       icon_hl = 'AwsExplorerIconLog',
-      hl = 'AwsExplorerFile',
+      hl = 'AwsExplorerFolder',
       meta = tostring(hist_count),
-      expandable = false,
+      details = tostring(hist_count) .. ' sent',
+      expandable = true,
     },
     {
       id = qnode.id .. '::templates',
@@ -659,10 +653,89 @@ local function make_queue_children(qnode)
       queue_name = qnode.name,
       icon = icons.glyphs.pin,
       icon_hl = 'AwsExplorerIconDoc',
-      hl = 'AwsExplorerFile',
+      hl = 'AwsExplorerFolder',
       meta = tostring(tmpl_count),
-      expandable = false,
+      details = tostring(tmpl_count) .. ' saved',
+      expandable = true,
     },
+  }
+end
+
+local function make_message_node(qnode, msg, idx)
+  local attrs = msg.Attributes or {}
+  local sent_ms = tonumber(attrs.SentTimestamp)
+  local ts = sent_ms and os.date('%Y-%m-%d %H:%M:%S', math.floor(sent_ms / 1000)) or ''
+  local rc = tonumber(attrs.ApproximateReceiveCount) or 1
+  local id = tostring(msg.MessageId or ('msg-' .. tostring(idx)))
+  return {
+    id = qnode.id .. '::msg::' .. id .. '::' .. tostring(idx),
+    service = 'sqs',
+    kind = 'sqs_message',
+    name = id,
+    label = id,
+    queue_node = qnode,
+    msg = msg,
+    timestamp = ts,
+    details = 'rc:' .. tostring(rc),
+    details_hl = rc > 1 and 'DiagnosticWarn' or 'AwsExplorerMeta',
+    size = body_size_bytes(msg.Body or ''),
+    icon = icons.glyphs.file,
+    icon_hl = 'AwsExplorerIconJson',
+    hl = 'AwsExplorerFile',
+    expandable = false,
+  }
+end
+
+local function make_history_node(qnode, entry)
+  local p = entry.payload or {}
+  local ident = (entry.message_id and entry.message_id ~= '') and entry.message_id or tostring(entry.id)
+  local detail = ''
+  if tonumber(p.delay_seconds) and tonumber(p.delay_seconds) > 0 then
+    detail = 'delay:' .. tostring(p.delay_seconds) .. 's'
+  elseif p.message_group_id and p.message_group_id ~= '' then
+    detail = 'grp:' .. tostring(p.message_group_id)
+  end
+  return {
+    id = qnode.id .. '::hist::' .. tostring(entry.id),
+    service = 'sqs',
+    kind = 'sqs_history_item',
+    name = ident,
+    label = ident,
+    queue_node = qnode,
+    entry = entry,
+    timestamp = tostring(entry.ts or ''),
+    details = detail,
+    size = body_size_bytes(p.body),
+    icon = icons.glyphs.history,
+    icon_hl = 'AwsExplorerIconLog',
+    hl = 'AwsExplorerFile',
+    expandable = false,
+  }
+end
+
+local function make_template_node(qnode, tmpl)
+  local p = tmpl.payload or {}
+  local detail = ''
+  if tonumber(p.delay_seconds) and tonumber(p.delay_seconds) > 0 then
+    detail = 'delay:' .. tostring(p.delay_seconds) .. 's'
+  elseif p.message_group_id and p.message_group_id ~= '' then
+    detail = 'grp:' .. tostring(p.message_group_id)
+  end
+  return {
+    id = qnode.id .. '::tmpl::' .. tostring(tmpl.id),
+    service = 'sqs',
+    kind = 'sqs_template_item',
+    name = tostring(tmpl.name or 'unnamed'),
+    label = tostring(tmpl.name or 'unnamed'),
+    queue_node = qnode,
+    tmpl = tmpl,
+    timestamp = tostring(tmpl.ts or ''),
+    details = detail,
+    size = body_size_bytes(p.body),
+    icon = icons.glyphs.file,
+    icon_hl = 'AwsExplorerIconDoc',
+    hl = 'AwsExplorerFile',
+    expandable = false,
   }
 end
 
@@ -676,7 +749,7 @@ local function resolve_queue_node(node)
   return node.queue_node
 end
 
-local function refresh_queue_children(qnode, drawer)
+local function refresh_queue_tree(qnode, drawer)
   if not qnode then
     return
   end
@@ -685,10 +758,27 @@ local function refresh_queue_children(qnode, drawer)
     local ok, mod = pcall(require, 'aws-explorer.ui.drawer')
     d = ok and mod or nil
   end
-  if d and d.is_expanded and d.is_expanded(qnode.id) then
-    d.set_cached(qnode.id, make_queue_children(qnode))
-    d.render()
+  if not d then
+    return
   end
+  if d.is_expanded and d.is_expanded(qnode.id) then
+    d.set_cached(qnode.id, make_queue_children(qnode))
+  end
+  if d.is_expanded and d.is_expanded(qnode.id .. '::history') then
+    local hnodes = {}
+    for _, e in ipairs(M.history.list(qnode.name)) do
+      table.insert(hnodes, make_history_node(qnode, e))
+    end
+    d.set_cached(qnode.id .. '::history', hnodes)
+  end
+  if d.is_expanded and d.is_expanded(qnode.id .. '::templates') then
+    local tnodes = {}
+    for _, t in ipairs(M.templates.list(qnode.name)) do
+      table.insert(tnodes, make_template_node(qnode, t))
+    end
+    d.set_cached(qnode.id .. '::templates', tnodes)
+  end
+  d.render()
 end
 
 M.ops = {}
@@ -773,6 +863,30 @@ local function hydrate_queue_nodes(nodes)
   if #nodes == 0 then
     return
   end
+  local by_name = {}
+  for _, n in ipairs(nodes) do
+    if n.kind == 'queue' and n.name then
+      by_name[n.name] = n
+    end
+  end
+
+  local function update_dlq_badges()
+    for _, q in ipairs(nodes) do
+      if q.kind == 'queue' and q.attrs then
+        local dlq_count = 0
+        if q.dlq_name and by_name[q.dlq_name] and by_name[q.dlq_name].attrs then
+          local da = by_name[q.dlq_name].attrs
+          dlq_count = (tonumber(da.ApproximateNumberOfMessages) or 0)
+            + (tonumber(da.ApproximateNumberOfMessagesNotVisible) or 0)
+        end
+        q.dlq_count = dlq_count
+        q.meta = M.format_queue_meta(q.attrs, dlq_count)
+        q.details = q.meta
+        q.details_hl = dlq_count > 0 and 'DiagnosticWarn' or 'AwsExplorerMeta'
+      end
+    end
+  end
+
   local idx = 1
   local in_flight = 0
   local attrs_wanted = {
@@ -783,7 +897,6 @@ local function hydrate_queue_nodes(nodes)
     'RedrivePolicy',
     'FifoQueue',
   }
-
   local function pump()
     while in_flight < ATTR_CONCURRENCY and idx <= #nodes do
       local node = nodes[idx]
@@ -796,13 +909,10 @@ local function hydrate_queue_nodes(nodes)
             node.attrs = data.Attributes
             node.arn = data.Attributes.QueueArn
             node.dlq_arn, node.dlq_name = M.parse_dlq(data.Attributes)
-            node.meta = M.format_queue_meta(data.Attributes)
+            update_dlq_badges()
             local ok_d, drawer = pcall(require, 'aws-explorer.ui.drawer')
             if ok_d and drawer.is_open() and drawer.active_service() == 'sqs' then
-              if drawer.is_expanded(node.id) then
-                drawer.set_cached(node.id, make_queue_children(node))
-              end
-              drawer.render()
+              refresh_queue_tree(node, drawer)
             end
           end
           pump()
@@ -810,13 +920,46 @@ local function hydrate_queue_nodes(nodes)
       end
     end
   end
-
   pump()
 end
 
 function M.fetch_children(node, cb)
   if node.kind == 'queue' then
     cb(nil, make_queue_children(node))
+    return
+  end
+  if node.kind == 'queue_messages' and node.queue_node then
+    local qnode = node.queue_node
+    notify(('Polling %s... (note: increments ApproximateReceiveCount)'):format(qnode.name))
+    M.ops.receive_messages(qnode.queue_url, { visibility_timeout = 0 }, function(err, data)
+      if err then
+        cb(err)
+        return
+      end
+      local out = {}
+      for i, msg in ipairs((data and data.Messages) or {}) do
+        table.insert(out, make_message_node(qnode, msg, i))
+      end
+      cb(nil, out)
+    end)
+    return
+  end
+  if node.kind == 'queue_history' and node.queue_node then
+    local qnode = node.queue_node
+    local out = {}
+    for _, e in ipairs(M.history.list(qnode.name)) do
+      table.insert(out, make_history_node(qnode, e))
+    end
+    cb(nil, out)
+    return
+  end
+  if node.kind == 'queue_templates' and node.queue_node then
+    local qnode = node.queue_node
+    local out = {}
+    for _, t in ipairs(M.templates.list(qnode.name)) do
+      table.insert(out, make_template_node(qnode, t))
+    end
+    cb(nil, out)
     return
   end
   if node.kind ~= 'service' then
@@ -897,19 +1040,100 @@ function M.load_more(node, drawer)
 end
 
 -------------------------------------------------------------------------------
--- Actions: Messages, Sent History, Templates, Send Composer, DLQ, Metrics
+-- In-Panel Bottom Preview (Pure JSON body for messages/history/templates)
 -------------------------------------------------------------------------------
 
-local function format_body_preview(body)
-  if type(body) == 'table' then
-    return table.concat(pretty_json(body), '\n'), 'json'
+local function paint_preview(ctx, title, lines, ft)
+  if not (ctx and ctx.preview) then
+    return
   end
-  local str = tostring(body or '')
-  local ok_j, decoded = pcall(vim.json.decode, str)
-  if ok_j and type(decoded) == 'table' then
-    return table.concat(pretty_json(decoded), '\n'), 'json'
+  pcall(function()
+    ctx.preview:reset()
+    ctx.preview:set_title(title)
+    ctx.preview:set_lines(lines)
+    if ft and ft ~= '' then
+      ctx.preview:highlight({ ft = ft })
+    end
+  end)
+end
+
+function M.preview_in_pane(node, ctx)
+  if not node then
+    paint_preview(ctx, 'Preview', { '' })
+    return
   end
-  return str, 'text'
+  if node.kind == 'sqs_message' and node.msg then
+    local lines, ft = format_body_preview(node.msg.Body)
+    local title = ('Message · %s'):format(body_size_str(node.msg.Body or ''))
+    paint_preview(ctx, title, lines, ft)
+    return
+  end
+  if node.kind == 'sqs_history_item' and node.entry then
+    local body = node.entry.payload and node.entry.payload.body
+    local lines, ft = format_body_preview(body)
+    local title = ('Sent · %s'):format(body_size_str(body))
+    paint_preview(ctx, title, lines, ft)
+    return
+  end
+  if node.kind == 'sqs_template_item' and node.tmpl then
+    local body = node.tmpl.payload and node.tmpl.payload.body
+    local lines, ft = format_body_preview(body)
+    local title = ('%s · %s'):format(tostring(node.tmpl.name or 'Template'), body_size_str(body))
+    paint_preview(ctx, title, lines, ft)
+    return
+  end
+  if node.kind == 'queue' then
+    local lines = {
+      'Queue:     ' .. node.name,
+      'Type:      ' .. (node.is_fifo and 'FIFO' or 'Standard'),
+      'URL:       ' .. tostring(node.queue_url or ''),
+      'Messages:  ' .. (node.meta ~= '' and node.meta or 'loading...'),
+    }
+    if node.dlq_name then
+      table.insert(lines, 'DLQ:       ' .. node.dlq_name .. '  (press `g` to jump)')
+    end
+    table.insert(lines, '')
+    table.insert(lines, 'Press `l` to expand Messages / Sent History / Templates, `s` to send, `K` for full attributes.')
+    paint_preview(ctx, 'Queue: ' .. node.name, lines)
+    return
+  end
+  if node.kind == 'queue_messages' then
+    paint_preview(ctx, 'Messages', {
+      'Press `l` to poll visible messages (note: increments ApproximateReceiveCount).',
+      'Press `r` to re-poll, `D` to purge queue.',
+    })
+    return
+  end
+  if node.kind == 'queue_history' then
+    paint_preview(ctx, 'Sent History', {
+      'Chronological log of messages sent from Neovim to this queue (strictly scoped by profile + region).',
+      'Press `l` to expand, `t` on an entry to copy into Templates, `D` to clear.',
+    })
+    return
+  end
+  if node.kind == 'queue_templates' then
+    paint_preview(ctx, 'Templates', {
+      'Permanent named payloads for this queue.',
+      'Press `l` to expand, `a` to add a new template, `n` to rename, `D` to delete/clear.',
+    })
+    return
+  end
+  paint_preview(ctx, 'Preview', { '' })
+end
+
+-------------------------------------------------------------------------------
+-- Actions: Send Composer, Details (K), Templates, DLQ, Metrics, CRUD
+-------------------------------------------------------------------------------
+
+local function message_to_payload(msg, is_fifo)
+  local body_val = msg.Body or ''
+  local ok_j, dec = pcall(vim.json.decode, body_val)
+  local payload = M.default_send_payload(is_fifo)
+  payload.body = (ok_j and type(dec) == 'table') and dec or body_val
+  if msg.MessageAttributes and next(msg.MessageAttributes) ~= nil then
+    payload.message_attributes = msg.MessageAttributes
+  end
+  return payload
 end
 
 local function format_message_details(msg)
@@ -966,31 +1190,6 @@ local function format_payload_details(header_lines, payload)
   return lines
 end
 
-local function message_to_payload(msg, is_fifo)
-  local body_val = msg.Body or ''
-  local ok_j, dec = pcall(vim.json.decode, body_val)
-  local payload = M.default_send_payload(is_fifo)
-  payload.body = (ok_j and type(dec) == 'table') and dec or body_val
-  if msg.MessageAttributes and next(msg.MessageAttributes) ~= nil then
-    payload.message_attributes = msg.MessageAttributes
-  end
-  return payload
-end
-
-local function prompt_save_template(qnode, payload, drawer, on_saved)
-  vim.ui.input({ prompt = 'Save as template name: ' }, function(val)
-    if val and vim.trim(val) ~= '' then
-      local name = vim.trim(val)
-      M.templates.save(qnode.name, name, payload)
-      notify('Saved template: ' .. name)
-      refresh_queue_children(qnode, drawer)
-      if on_saved then
-        on_saved(name)
-      end
-    end
-  end)
-end
-
 local function open_send_composer(qnode, drawer, initial_payload)
   if not ensure_writable() then
     return
@@ -1022,7 +1221,7 @@ local function open_send_composer(qnode, drawer, initial_payload)
         end
         M.history.record(qnode.name, parsed.raw, nil, data and data.MessageId or nil)
         notify(('Sent message %s -> %s'):format(tostring(data and data.MessageId or ''), qnode.name))
-        refresh_queue_children(qnode, drawer)
+        refresh_queue_tree(qnode, drawer)
         if drawer then
           drawer.refresh_node_id('sqs::root')
         end
@@ -1032,7 +1231,7 @@ local function open_send_composer(qnode, drawer, initial_payload)
   })
 end
 
-local function open_new_template_editor(qnode, drawer, on_done)
+local function open_new_template_editor(qnode, drawer)
   vim.ui.input({ prompt = 'New template name: ' }, function(val)
     if not val or vim.trim(val) == '' then
       return
@@ -1053,464 +1252,96 @@ local function open_new_template_editor(qnode, drawer, on_done)
         end
         M.templates.save(qnode.name, name, parsed.raw)
         notify('Saved template: ' .. name)
-        refresh_queue_children(qnode, drawer)
+        refresh_queue_tree(qnode, drawer)
         done(true)
-        if on_done then
-          on_done()
-        end
       end,
     })
   end)
-end
-
-local function refocus_drawer(drawer)
-  if not (drawer and drawer.is_open and drawer.is_open()) then
-    return
-  end
-  vim.schedule(function()
-    if drawer.is_open() then
-      local win = drawer.list_win()
-      if win and vim.api.nvim_win_is_valid(win) then
-        vim.api.nvim_set_current_win(win)
-      end
-    end
-  end)
-end
-
-function M.open_messages_view(qnode, drawer)
-  notify(('Polling %s... (note: increments ApproximateReceiveCount)'):format(qnode.name))
-  M.ops.receive_messages(qnode.queue_url, { visibility_timeout = 0 }, function(err, data)
-    if err then
-      notify(err.message, vim.log.levels.ERROR)
-      return
-    end
-    local msgs = (data and data.Messages) or {}
-    if #msgs == 0 then
-      notify(('No visible messages in %s'):format(qnode.name))
-      return
-    end
-
-    local ok_snacks, Snacks = pcall(require, 'snacks')
-    if not (ok_snacks and Snacks and Snacks.picker) then
-      popup.show('SQS Message Details', format_message_details(msgs[1]))
-      return
-    end
-
-    local items = {}
-    for i, msg in ipairs(msgs) do
-      local body_text, body_ft = format_body_preview(msg.Body)
-      local text, chunks = M.format_message_item(msg)
-      table.insert(items, {
-        idx = i,
-        text = text,
-        chunks = chunks,
-        msg = msg,
-        preview = {
-          text = body_text,
-          ft = body_ft,
-        },
-      })
-    end
-
-    local keep_focus_elsewhere = false
-    Snacks.picker.pick({
-      source = 'aws_sqs_messages',
-      title = ('SQS Messages: %s (%d)'):format(qnode.name, #msgs),
-      items = items,
-      focus = 'list',
-      layout = sqs_picker_layout(),
-      preview = 'preview',
-      format = function(item)
-        return item.chunks
-      end,
-      on_close = function()
-        if not keep_focus_elsewhere then
-          refocus_drawer(drawer)
-        end
-      end,
-      confirm = function(picker, item)
-        if item and item.msg then
-          keep_focus_elsewhere = true
-          picker:close()
-          open_send_composer(qnode, drawer, message_to_payload(item.msg, qnode.is_fifo))
-        end
-      end,
-      actions = {
-        sqs_help = function()
-          popup.show('SQS Messages Keymaps', {
-            ' l / <M-l> / <CR> / s   Edit & Send message copy',
-            ' K                      Inspect full message metadata',
-            ' t                      Save message as Template',
-            ' y                      Yank message body JSON',
-            ' D                      Delete message from queue',
-            ' r                      Re-poll next batch',
-            ' / / i                  Filter list',
-            ' h / <M-h> / q / <Esc>  Back to AWS Explorer',
-          })
-        end,
-        sqs_details = function(_, item)
-          if item and item.msg then
-            popup.show('SQS Message Details', format_message_details(item.msg))
-          end
-        end,
-        sqs_yank = function(_, item)
-          if item and item.msg then
-            yank(item.msg.Body or '', 'message body')
-          end
-        end,
-        sqs_save_tmpl = function(_, item)
-          if not (item and item.msg) then
-            return
-          end
-          prompt_save_template(qnode, message_to_payload(item.msg, qnode.is_fifo), drawer)
-        end,
-        sqs_delete_msg = function(picker, item)
-          if not (item and item.msg and item.msg.ReceiptHandle) then
-            return
-          end
-          if not ensure_writable() then
-            return
-          end
-          M.ops.delete_message(qnode.queue_url, item.msg.ReceiptHandle, function(derr)
-            if derr then
-              notify(derr.message, vim.log.levels.ERROR)
-              return
-            end
-            notify('Deleted message ' .. tostring(item.msg.MessageId or ''))
-            picker:close()
-            if drawer then
-              drawer.refresh_node_id('sqs::root')
-            end
-          end)
-        end,
-        sqs_repoll = function(picker)
-          keep_focus_elsewhere = true
-          picker:close()
-          M.open_messages_view(qnode, drawer)
-        end,
-      },
-      win = {
-        list = {
-          wo = {
-            winbar = '%#AwsExplorerWinbar# Messages %= l:send · K:details · ?:keys %*',
-          },
-          keys = {
-            ['l'] = 'confirm',
-            ['<M-l>'] = 'confirm',
-            ['s'] = 'confirm',
-            ['h'] = 'close',
-            ['<M-h>'] = 'close',
-            ['/'] = 'focus_input',
-            ['i'] = 'focus_input',
-            ['K'] = 'sqs_details',
-            ['?'] = 'sqs_help',
-            ['t'] = 'sqs_save_tmpl',
-            ['y'] = 'sqs_yank',
-            ['D'] = 'sqs_delete_msg',
-            ['r'] = 'sqs_repoll',
-          },
-        },
-      },
-    })
-  end)
-end
-
-function M.open_history_view(qnode, drawer)
-  local entries = M.history.list(qnode.name)
-  if #entries == 0 then
-    notify(('No sent history for %s in this profile/region yet. Press `s` to send.'):format(qnode.name))
-    return
-  end
-
-  local ok_snacks, Snacks = pcall(require, 'snacks')
-  if not (ok_snacks and Snacks and Snacks.picker) then
-    open_send_composer(qnode, drawer, entries[1].payload)
-    return
-  end
-
-  local items = {}
-  for i, entry in ipairs(entries) do
-    local text, chunks = M.format_history_item(entry)
-    local body_text, body_ft = format_body_preview(entry.payload and entry.payload.body)
-    table.insert(items, {
-      idx = i,
-      text = text,
-      chunks = chunks,
-      entry = entry,
-      preview = {
-        text = body_text,
-        ft = body_ft,
-      },
-    })
-  end
-
-  local keep_focus_elsewhere = false
-  Snacks.picker.pick({
-    source = 'aws_sqs_history',
-    title = ('SQS Sent History: %s (%d)'):format(qnode.name, #entries),
-    items = items,
-    focus = 'list',
-    layout = sqs_picker_layout(),
-    preview = 'preview',
-    format = function(item)
-      return item.chunks
-    end,
-    on_close = function()
-      if not keep_focus_elsewhere then
-        refocus_drawer(drawer)
-      end
-    end,
-    confirm = function(picker, item)
-      if item and item.entry then
-        keep_focus_elsewhere = true
-        picker:close()
-        open_send_composer(qnode, drawer, item.entry.payload)
-      end
-    end,
-    actions = {
-      sqs_help = function()
-        popup.show('SQS Sent History Keymaps', {
-          ' l / <M-l> / <CR> / s   Edit & Send payload',
-          ' K                      Inspect full sent metadata',
-          ' t                      Save as Template (copies)',
-          ' y                      Yank message body JSON',
-          ' D                      Delete history entry',
-          ' / / i                  Filter list',
-          ' h / <M-h> / q / <Esc>  Back to AWS Explorer',
-        })
-      end,
-      sqs_details = function(_, item)
-        if not (item and item.entry) then
-          return
-        end
-        local hdr = { 'Sent:      ' .. tostring(item.entry.ts or 'unknown') }
-        if item.entry.message_id and item.entry.message_id ~= '' then
-          table.insert(hdr, 'MessageId: ' .. item.entry.message_id)
-        end
-        popup.show('SQS Sent Details', format_payload_details(hdr, item.entry.payload))
-      end,
-      sqs_save_tmpl = function(_, item)
-        if not (item and item.entry) then
-          return
-        end
-        prompt_save_template(qnode, item.entry.payload, drawer)
-      end,
-      sqs_yank = function(_, item)
-        if item and item.entry then
-          local body_text = format_body_preview(item.entry.payload and item.entry.payload.body)
-          yank(body_text, 'message body')
-        end
-      end,
-      sqs_del_hist = function(picker, item)
-        if not (item and item.entry) then
-          return
-        end
-        M.history.remove(qnode.name, item.entry.id)
-        notify('Removed history entry')
-        refresh_queue_children(qnode, drawer)
-        local has_more = #M.history.list(qnode.name) > 0
-        if has_more then
-          keep_focus_elsewhere = true
-        end
-        picker:close()
-        if has_more then
-          M.open_history_view(qnode, drawer)
-        end
-      end,
-    },
-    win = {
-      list = {
-        wo = {
-          winbar = '%#AwsExplorerWinbar# Sent History %= l:send · K:details · ?:keys %*',
-        },
-        keys = {
-          ['l'] = 'confirm',
-          ['<M-l>'] = 'confirm',
-          ['s'] = 'confirm',
-          ['h'] = 'close',
-          ['<M-h>'] = 'close',
-          ['/'] = 'focus_input',
-          ['i'] = 'focus_input',
-          ['K'] = 'sqs_details',
-          ['?'] = 'sqs_help',
-          ['t'] = 'sqs_save_tmpl',
-          ['y'] = 'sqs_yank',
-          ['D'] = 'sqs_del_hist',
-        },
-      },
-    },
-  })
-end
-
-function M.open_templates_view(qnode, drawer)
-  local tmpls = M.templates.list(qnode.name)
-  if #tmpls == 0 then
-    notify(('No templates for %s yet. Press `a` on Templates or `t` from Messages/History.'):format(qnode.name))
-    return
-  end
-
-  local ok_snacks, Snacks = pcall(require, 'snacks')
-  if not (ok_snacks and Snacks and Snacks.picker) then
-    open_send_composer(qnode, drawer, tmpls[1].payload)
-    return
-  end
-
-  local items = {}
-  for i, tmpl in ipairs(tmpls) do
-    local text, chunks = M.format_template_item(tmpl)
-    local body_text, body_ft = format_body_preview(tmpl.payload and tmpl.payload.body)
-    table.insert(items, {
-      idx = i,
-      text = text,
-      chunks = chunks,
-      tmpl = tmpl,
-      preview = {
-        text = body_text,
-        ft = body_ft,
-      },
-    })
-  end
-
-  local keep_focus_elsewhere = false
-  Snacks.picker.pick({
-    source = 'aws_sqs_templates',
-    title = ('SQS Templates: %s (%d)'):format(qnode.name, #tmpls),
-    items = items,
-    focus = 'list',
-    layout = sqs_picker_layout(),
-    preview = 'preview',
-    format = function(item)
-      return item.chunks
-    end,
-    on_close = function()
-      if not keep_focus_elsewhere then
-        refocus_drawer(drawer)
-      end
-    end,
-    confirm = function(picker, item)
-      if item and item.tmpl then
-        keep_focus_elsewhere = true
-        picker:close()
-        open_send_composer(qnode, drawer, item.tmpl.payload)
-      end
-    end,
-    actions = {
-      sqs_help = function()
-        popup.show('SQS Templates Keymaps', {
-          ' l / <M-l> / <CR> / s   Edit & Send template',
-          ' K                      Inspect template metadata',
-          ' a                      Add new template',
-          ' n                      Rename template',
-          ' y                      Yank template body JSON',
-          ' D                      Delete template',
-          ' / / i                  Filter list',
-          ' h / <M-h> / q / <Esc>  Back to AWS Explorer',
-        })
-      end,
-      sqs_details = function(_, item)
-        if not (item and item.tmpl) then
-          return
-        end
-        local hdr = { 'Template:  ' .. tostring(item.tmpl.name or 'unnamed') }
-        if item.tmpl.ts and item.tmpl.ts ~= '' then
-          table.insert(hdr, 'Updated:   ' .. item.tmpl.ts)
-        end
-        popup.show('SQS Template Details', format_payload_details(hdr, item.tmpl.payload))
-      end,
-      sqs_add_tmpl = function(picker)
-        keep_focus_elsewhere = true
-        picker:close()
-        open_new_template_editor(qnode, drawer)
-      end,
-      sqs_rename_tmpl = function(picker, item)
-        if not (item and item.tmpl) then
-          return
-        end
-        vim.ui.input({ prompt = 'Rename template: ', default = item.tmpl.name or '' }, function(val)
-          if val and vim.trim(val) ~= '' then
-            M.templates.rename(qnode.name, item.tmpl.id, vim.trim(val))
-            notify('Renamed template: ' .. vim.trim(val))
-            keep_focus_elsewhere = true
-            picker:close()
-            M.open_templates_view(qnode, drawer)
-          end
-        end)
-      end,
-      sqs_yank = function(_, item)
-        if item and item.tmpl then
-          local body_text = format_body_preview(item.tmpl.payload and item.tmpl.payload.body)
-          yank(body_text, 'template body')
-        end
-      end,
-      sqs_del_tmpl = function(picker, item)
-        if not (item and item.tmpl) then
-          return
-        end
-        M.templates.remove(qnode.name, item.tmpl.id)
-        notify('Deleted template: ' .. tostring(item.tmpl.name or ''))
-        refresh_queue_children(qnode, drawer)
-        local has_more = #M.templates.list(qnode.name) > 0
-        if has_more then
-          keep_focus_elsewhere = true
-        end
-        picker:close()
-        if has_more then
-          M.open_templates_view(qnode, drawer)
-        end
-      end,
-    },
-    win = {
-      list = {
-        wo = {
-          winbar = '%#AwsExplorerWinbar# Templates %= l:send · K:details · ?:keys %*',
-        },
-        keys = {
-          ['l'] = 'confirm',
-          ['<M-l>'] = 'confirm',
-          ['s'] = 'confirm',
-          ['h'] = 'close',
-          ['<M-h>'] = 'close',
-          ['/'] = 'focus_input',
-          ['i'] = 'focus_input',
-          ['K'] = 'sqs_details',
-          ['?'] = 'sqs_help',
-          ['a'] = 'sqs_add_tmpl',
-          ['n'] = 'sqs_rename_tmpl',
-          ['y'] = 'sqs_yank',
-          ['D'] = 'sqs_del_tmpl',
-        },
-      },
-    },
-  })
 end
 
 function M.open(node, drawer)
-  if node.kind == 'queue_messages' and node.queue_node then
-    M.open_messages_view(node.queue_node, drawer)
-  elseif node.kind == 'queue_history' and node.queue_node then
-    M.open_history_view(node.queue_node, drawer)
-  elseif node.kind == 'queue_templates' and node.queue_node then
-    M.open_templates_view(node.queue_node, drawer)
-  end
-end
-
-function M.preview(node, drawer)
-  if node.kind == 'queue' then
-    M.open_messages_view(node, drawer)
-  else
-    M.open(node, drawer)
+  if node.kind == 'sqs_message' and node.queue_node and node.msg then
+    open_send_composer(node.queue_node, drawer, message_to_payload(node.msg, node.queue_node.is_fifo))
+  elseif node.kind == 'sqs_history_item' and node.queue_node and node.entry then
+    open_send_composer(node.queue_node, drawer, node.entry.payload)
+  elseif node.kind == 'sqs_template_item' and node.queue_node and node.tmpl then
+    open_send_composer(node.queue_node, drawer, node.tmpl.payload)
   end
 end
 
 function M.send_message(node, drawer)
+  if node.kind == 'sqs_message' or node.kind == 'sqs_history_item' or node.kind == 'sqs_template_item' then
+    M.open(node, drawer)
+    return
+  end
+  local qnode = resolve_queue_node(node)
+  if qnode then
+    open_send_composer(qnode, drawer, nil)
+  end
+end
+
+function M.save_template(node, drawer)
   local qnode = resolve_queue_node(node)
   if not qnode then
     return
   end
-  open_send_composer(qnode, drawer, nil)
+  local payload
+  if node.kind == 'sqs_message' and node.msg then
+    payload = message_to_payload(node.msg, qnode.is_fifo)
+  elseif node.kind == 'sqs_history_item' and node.entry then
+    payload = node.entry.payload
+  else
+    notify('Select a message or sent history entry to save as template', vim.log.levels.INFO)
+    return
+  end
+  vim.ui.input({ prompt = 'Save as template name: ' }, function(val)
+    if val and vim.trim(val) ~= '' then
+      local name = vim.trim(val)
+      M.templates.save(qnode.name, name, payload)
+      notify('Saved template: ' .. name)
+      refresh_queue_tree(qnode, drawer)
+    end
+  end)
+end
+
+function M.rename_template(node, drawer)
+  if not (node and node.kind == 'sqs_template_item' and node.queue_node and node.tmpl) then
+    return
+  end
+  local qnode = node.queue_node
+  vim.ui.input({ prompt = 'Rename template: ', default = node.tmpl.name or '' }, function(val)
+    if val and vim.trim(val) ~= '' then
+      M.templates.rename(qnode.name, node.tmpl.id, vim.trim(val))
+      notify('Renamed template: ' .. vim.trim(val))
+      refresh_queue_tree(qnode, drawer)
+    end
+  end)
 end
 
 function M.inspect(node)
+  if not node then
+    return
+  end
+  if node.kind == 'sqs_message' and node.msg then
+    popup.show('SQS Message Details', format_message_details(node.msg))
+    return
+  end
+  if node.kind == 'sqs_history_item' and node.entry then
+    local hdr = { 'Sent:      ' .. tostring(node.entry.ts or 'unknown') }
+    if node.entry.message_id and node.entry.message_id ~= '' then
+      table.insert(hdr, 'MessageId: ' .. node.entry.message_id)
+    end
+    popup.show('SQS Sent Details', format_payload_details(hdr, node.entry.payload))
+    return
+  end
+  if node.kind == 'sqs_template_item' and node.tmpl then
+    local hdr = { 'Template:  ' .. tostring(node.tmpl.name or 'unnamed') }
+    if node.tmpl.ts and node.tmpl.ts ~= '' then
+      table.insert(hdr, 'Updated:   ' .. node.tmpl.ts)
+    end
+    popup.show('SQS Template Details', format_payload_details(hdr, node.tmpl.payload))
+    return
+  end
   local qnode = resolve_queue_node(node)
   if not qnode then
     return
@@ -1543,7 +1374,6 @@ function M.inspect(node)
       local ok_j, dec = pcall(vim.json.decode, attrs.RedrivePolicy)
       vim.list_extend(lines, ok_j and pretty_json(dec) or { attrs.RedrivePolicy })
     end
-
     M.ops.list_tags(qnode.queue_url, function(terr, tdata)
       if not terr and tdata and tdata.Tags and next(tdata.Tags) ~= nil then
         table.insert(lines, '')
@@ -1566,47 +1396,11 @@ function M.metrics(node)
   metrics_ui.open({
     title = 'SQS Metrics · ' .. qnode.name,
     series = {
-      {
-        id = 'visible',
-        label = 'Messages Visible',
-        namespace = 'AWS/SQS',
-        metric = 'ApproximateNumberOfMessagesVisible',
-        dimensions = dims,
-        stat = 'Average',
-      },
-      {
-        id = 'inflight',
-        label = 'Messages In-Flight',
-        namespace = 'AWS/SQS',
-        metric = 'ApproximateNumberOfMessagesNotVisible',
-        dimensions = dims,
-        stat = 'Average',
-      },
-      {
-        id = 'age',
-        label = 'Oldest Message Age',
-        namespace = 'AWS/SQS',
-        metric = 'ApproximateAgeOfOldestMessage',
-        dimensions = dims,
-        stat = 'Maximum',
-        unit = 's',
-      },
-      {
-        id = 'sent',
-        label = 'Messages Sent',
-        namespace = 'AWS/SQS',
-        metric = 'NumberOfMessagesSent',
-        dimensions = dims,
-        stat = 'Sum',
-      },
-      {
-        id = 'deleted',
-        label = 'Messages Deleted',
-        namespace = 'AWS/SQS',
-        metric = 'NumberOfMessagesDeleted',
-        dimensions = dims,
-        stat = 'Sum',
-      },
+      { id = 'visible', label = 'Messages Visible', namespace = 'AWS/SQS', metric = 'ApproximateNumberOfMessagesVisible', dimensions = dims, stat = 'Average' },
+      { id = 'inflight', label = 'Messages In-Flight', namespace = 'AWS/SQS', metric = 'ApproximateNumberOfMessagesNotVisible', dimensions = dims, stat = 'Average' },
+      { id = 'age', label = 'Oldest Message Age', namespace = 'AWS/SQS', metric = 'ApproximateAgeOfOldestMessage', dimensions = dims, stat = 'Maximum', unit = 's' },
+      { id = 'sent', label = 'Messages Sent', namespace = 'AWS/SQS', metric = 'NumberOfMessagesSent', dimensions = dims, stat = 'Sum' },
+      { id = 'deleted', label = 'Messages Deleted', namespace = 'AWS/SQS', metric = 'NumberOfMessagesDeleted', dimensions = dims, stat = 'Sum' },
     },
   })
 end
@@ -1626,10 +1420,7 @@ end
 
 function M.redrive(node, drawer)
   local qnode = resolve_queue_node(node)
-  if not qnode then
-    return
-  end
-  if not ensure_writable() then
+  if not qnode or not ensure_writable() then
     return
   end
   local function run_with_arn(arn)
@@ -1637,12 +1428,10 @@ function M.redrive(node, drawer)
       if not lerr and ldata and ldata.Results and #ldata.Results > 0 then
         local top = ldata.Results[1]
         if top.Status == 'RUNNING' then
-          notify(
-            ('Redrive RUNNING: moved %s / %s'):format(
-              tostring(top.ApproximateNumberOfMessagesMoved or 0),
-              tostring(top.ApproximateNumberOfMessagesToMove or '?')
-            )
-          )
+          notify(('Redrive RUNNING: moved %s / %s'):format(
+            tostring(top.ApproximateNumberOfMessagesMoved or 0),
+            tostring(top.ApproximateNumberOfMessagesToMove or '?')
+          ))
           return
         end
       end
@@ -1663,7 +1452,6 @@ function M.redrive(node, drawer)
       end)
     end)
   end
-
   if qnode.arn then
     run_with_arn(qnode.arn)
   else
@@ -1679,10 +1467,7 @@ function M.redrive(node, drawer)
 end
 
 function M.purge(qnode, drawer, picker)
-  if not qnode then
-    return
-  end
-  if not ensure_writable() then
+  if not qnode or not ensure_writable() then
     return
   end
   inline_input.open({
@@ -1701,13 +1486,14 @@ function M.purge(qnode, drawer, picker)
         end
         notify('Purged queue: ' .. qnode.name)
         drawer.refresh_node_id('sqs::root')
+        drawer.refresh_node_id(qnode.id .. '::messages')
       end)
     end,
   })
 end
 
 function M.create(node, drawer, picker)
-  if node and node.kind == 'queue_templates' and node.queue_node then
+  if node and (node.kind == 'queue_templates' or node.kind == 'sqs_template_item') and node.queue_node then
     open_new_template_editor(node.queue_node, drawer)
     return
   end
@@ -1739,6 +1525,34 @@ function M.delete(node, drawer, picker)
   if not node then
     return
   end
+  if node.kind == 'sqs_message' and node.queue_node and node.msg and node.msg.ReceiptHandle then
+    if not ensure_writable() then
+      return
+    end
+    local qnode = node.queue_node
+    M.ops.delete_message(qnode.queue_url, node.msg.ReceiptHandle, function(err)
+      if err then
+        notify(err.message, vim.log.levels.ERROR)
+        return
+      end
+      notify('Deleted message ' .. tostring(node.msg.MessageId or ''))
+      drawer.refresh_node_id(qnode.id .. '::messages')
+      drawer.refresh_node_id('sqs::root')
+    end)
+    return
+  end
+  if node.kind == 'sqs_history_item' and node.queue_node and node.entry then
+    M.history.remove(node.queue_node.name, node.entry.id)
+    notify('Removed history entry')
+    refresh_queue_tree(node.queue_node, drawer)
+    return
+  end
+  if node.kind == 'sqs_template_item' and node.queue_node and node.tmpl then
+    M.templates.remove(node.queue_node.name, node.tmpl.id)
+    notify('Deleted template: ' .. tostring(node.tmpl.name or ''))
+    refresh_queue_tree(node.queue_node, drawer)
+    return
+  end
   if node.kind == 'queue_messages' and node.queue_node then
     M.purge(node.queue_node, drawer, picker)
     return
@@ -1751,7 +1565,7 @@ function M.delete(node, drawer, picker)
       end
       M.history.clear(qnode.name)
       notify('Cleared sent history: ' .. qnode.name)
-      refresh_queue_children(qnode, drawer)
+      refresh_queue_tree(qnode, drawer)
     end)
     return
   end
@@ -1763,14 +1577,11 @@ function M.delete(node, drawer, picker)
       end
       M.templates.clear(qnode.name)
       notify('Cleared templates: ' .. qnode.name)
-      refresh_queue_children(qnode, drawer)
+      refresh_queue_tree(qnode, drawer)
     end)
     return
   end
-  if node.kind ~= 'queue' then
-    return
-  end
-  if not ensure_writable() then
+  if node.kind ~= 'queue' or not ensure_writable() then
     return
   end
   vim.ui.select({ 'Cancel', 'Delete ' .. node.name }, { prompt = 'Delete SQS queue?' }, function(choice)
@@ -1789,6 +1600,20 @@ function M.delete(node, drawer, picker)
 end
 
 function M.yank_uri(node)
+  if node.kind == 'sqs_message' and node.msg then
+    yank(node.msg.Body or '', 'message body')
+    return
+  end
+  if node.kind == 'sqs_history_item' and node.entry then
+    local lines = format_body_preview(node.entry.payload and node.entry.payload.body)
+    yank(table.concat(lines, '\n'), 'message body')
+    return
+  end
+  if node.kind == 'sqs_template_item' and node.tmpl then
+    local lines = format_body_preview(node.tmpl.payload and node.tmpl.payload.body)
+    yank(table.concat(lines, '\n'), 'template body')
+    return
+  end
   local qnode = resolve_queue_node(node)
   if qnode and qnode.queue_url then
     yank(qnode.queue_url, 'Queue URL')

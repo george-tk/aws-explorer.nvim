@@ -34,7 +34,9 @@ An interactive AWS Explorer for Neovim inspired by **AWS Toolkit for VS Code**, 
      - `h` / `<M-h>` zooms out (close picker back to exact sidebar row → collapse/parent → Services Home → Accounts / Profiles).
    - Services under `lua/aws-explorer/services/` implement `{ id, name, root_node, fetch_children, keymaps, ... }` and keep raw CLI calls in `M.ops.*`.
    - **Universal Verb Grammar**: Every service and picker shares the same key meanings (`l`/`<CR>` open/primary, `h` back/close, `K` full metadata details popup at `zindex=200`, `a` add/create, `n` rename, `D` context-aware delete/purge/clear, `y`/`Y` yank, `r` refresh, `/` filter, `?` full plain-English help popup, `x` action palette).
-   - **Minimalist Pickers**: Wide left list (56%) with clean 2-column rows (`YYYY-MM-DD HH:MM:SS` + primary identifier, zero shorthand clutter or redundant row icons); right preview (44%) shows pure formatted payload/JSON only; short never-clipped winbar (`l:<primary> · K:details · ?:keys`) with full details in `K` and full keys in `?`.
+   - **Unified Adaptive Right Panel + Bottom Preview (`ui/drawer.lua`)**:
+     - **One docked right panel for every service**: Narrow (`38` cols) for Accounts and Services Home; automatically widens in-place (`wide_width = 0.72`, cycleable via `z`) for any service declaring `M.columns` (S3, SQS, and all upcoming services) with aligned multi-column expandable trees, pixel-aligned `winbar` column headers (`↑`/`↓` arrows), and direct `1`–`N` / `S` column sorting.
+     - **Built-in Toggleable Bottom Preview (`p`, default ON per service)**: Uses the bottom 45% of the right panel for live syntax-highlighted previews (S3 files with binary/size guards & JSON pretty-print, SQS pure JSON message bodies, Secrets, CloudWatch logs, EC2/RDS/Lambda details). Spatial `<C-j>` moves your real Vim cursor into the preview pane to scroll & visual-yank; `<C-k>` returns to the tree; `<C-h>`/`<C-j>` pass through to your editor/bottom terminal. Zero separate floating pickers.
 5. **Safe by Default**:
    - `<CR>` / `o` / `l` in browse mode opens a **read-only preview**; explicit `e` is required to enter live `s3://` edit mode.
    - Destructive actions (`d`) require confirmation; `read_only = true` blocks all writes per profile/preset.
@@ -137,20 +139,23 @@ require('aws-explorer').setup({
 - [x] Polish `README.md` and add vimdoc (`doc/aws-explorer.txt`).
 - [ ] Merge `dev` -> `main` for `v0.1.0` when ready.
 
-### Phase 5: Multi-Service Expansion (Services Home → Dedicated Per-Service Views)
+### Phase 5: Multi-Service Expansion (Unified Adaptive Right Panel + Bottom Preview)
+All services share the single adaptive-width docked right panel (`ui/drawer.lua`) with multi-column expandable trees (`M.columns`, `1`–`N` / `S` sorting, `z` width zoom) and a toggleable bottom preview pane (`p`, default ON per service, spatial `<C-j>`/`<C-k>` cursor navigation & visual yank, zero separate floating pickers).
 
-#### Phase 5A: Shared Primitives & Services Home Menu
-- [x] **Services Home → Per-Service View** in `ui/drawer.lua` (`active_service` in-place view swap, fluid `h` at depth 0 back to Services Home, `:AwsExplorer [service]` direct jump).
+#### Phase 5A: Shared Primitives, Unified Picker & Services Home Menu
+- [x] **Services Home → Per-Service View** in `ui/drawer.lua` (`active_service` in-place view swap, fluid `h` zoom-out to Services Home → Accounts/Profiles, `:AwsExplorer [service]` direct jump).
+- [x] **Unified Adaptive Right Panel + Bottom Preview**: Auto-widening `snacks_layout_box` (`wide_width = 0.72`, `z` zoom), aligned multi-column trees (`ui/table_picker.lua` helpers, `1`–`N` / `S` direct sort), toggleable bottom preview (`p`, `default_preview = true`, `<C-j>`/`<C-k>` spatial cursor navigation), and two-step `<Esc>` search.
+- [x] **S3 Unified Upgrade**: Multi-column expandable tree (`Name | Last Modified | Size | Storage`), debounced cached bottom preview with binary/size guards & `jq` JSON pretty-printing, `page_size = 1000`.
 - [x] **Dynamic `svc.keymaps` binder** driving buffer-local per-service keymaps, context-aware `?` help, and `x` fuzzy Action Palette (`read_only` aware).
 - [x] **`config.services`** ordered enable list (`{ 's3', 'sqs', ... }`) + service glyphs in `ui/icons.lua`.
 - [x] **`ui/buffer_editor.lua`**: Reusable scratch-buffer editor + `BufWriteCmd` `:w` write-back (with `sensitive = true` zero-disk mode).
 - [x] **`ui/metrics.lua`**: Batched CloudWatch `get-metric-data` sparkline & stats dashboard (`1`–`5` timeframes, `s` stat cycle, `r` refresh, `a` 30s auto-refresh).
 
-#### Phase 5B: SQS *(First New Service)*
-- [x] Expandable queue nodes with live `visible · in-flight` counts, `.fifo` & `→DLQ` badges, expanding into 3 children: **`Messages`**, **`Sent History`**, **`Templates`**.
-- [x] Metadata-only left pane in all 3 pickers (full pretty-printed JSON in right preview) with unified verb grammar (`l`/`<CR>` open/send, `h` close, `s` send, `t` save as template, `n` rename template, `a` add queue/template, `y` yank, `D` delete/purge/clear, `r` re-poll).
+#### Phase 5B: SQS *(First New Service — Unified Right Panel)*
+- [x] Multi-column expandable queue tree (`Name | Timestamp | Details | Size`) with live `visible · in-flight` counts and warning-highlighted `DLQ:<N>` badge (shown only when linked DLQ has unresolved messages), expanding into **`Messages`**, **`Sent History`**, **`Templates`**.
+- [x] Pure pretty-printed JSON body in the bottom preview pane (`<C-j>` to scroll/yank, `<C-k>` back to tree) with unified verb grammar (`l`/`<CR>`/`s` edit & send, `h` collapse/back, `t` save as template, `n` rename template, `a` add queue/template, `y`/`Y` yank, `D` context-aware delete/purge/clear, `K` metadata popup, `r` re-poll/refresh).
 - [x] Strict `profile + region + queue_name` separated `history` + `templates` store (`0600` perms) + nested-object JSON composer.
-- [x] `d` **DLQ Redrive** (`start-message-move-task` + progress); `g` **Go to linked DLQ**; `M` **Queue Metrics**; `K` full attributes/tags; `y`/`Y` yank URL/ARN.
+- [x] `d` **DLQ Redrive** (`start-message-move-task` + progress); `g` **Go to linked DLQ**; `M` **Queue Metrics**; `K` full attributes/tags.
 
 #### Phase 5C: Secrets Manager
 - [ ] Secrets tree (optional `/` prefix grouping, last-changed & rotation badges).

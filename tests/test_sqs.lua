@@ -14,14 +14,14 @@ T['queue_name_from_url and format_queue_meta parse standard, fifo, and DLQ'] = f
   eq(sqs.queue_name_from_url('https://sqs.eu-west-2.amazonaws.com/123456789012/orders.fifo'), 'orders.fifo')
   eq(sqs.queue_name_from_url('http://localhost:4566/000000000000/events/'), 'events')
 
-  eq(sqs.format_queue_meta({ ApproximateNumberOfMessages = '4', ApproximateNumberOfMessagesNotVisible = '0' }), '4')
+  eq(sqs.format_queue_meta({ ApproximateNumberOfMessages = '4', ApproximateNumberOfMessagesNotVisible = '0' }, 0), '4')
   eq(
     sqs.format_queue_meta({
       ApproximateNumberOfMessages = '12',
       ApproximateNumberOfMessagesNotVisible = '3',
       RedrivePolicy = '{"deadLetterTargetArn":"arn:aws:sqs:eu-west-2:123:orders-dlq","maxReceiveCount":3}',
-    }),
-    '12·3⟳ →DLQ'
+    }, 2),
+    '12·3⟳ DLQ:2'
   )
 
   local arn, name = sqs.parse_dlq({

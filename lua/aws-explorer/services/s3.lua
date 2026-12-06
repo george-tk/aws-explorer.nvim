@@ -16,7 +16,88 @@ local M = {
     { key = 'm', desc = 'Move (S3 pick-mode)', fn = 'move', mutating = true },
     { key = 'c', desc = 'Copy (S3 pick-mode)', fn = 'copy', mutating = true },
   },
+  default_sort = { id = 'last_modified', desc = true },
+  default_preview = true,
 }
+
+---@param iso? string
+---@return string
+function M.format_iso_timestamp(iso)
+  if type(iso) ~= 'string' or iso == '' then
+    return '—'
+  end
+  local date, time = iso:match('^(%d%d%d%d%-%d%d%-%d%d)[T ](%d%d:%d%d:%d%d)')
+  if date and time then
+    return date .. ' ' .. time
+  end
+  return iso:sub(1, 19)
+end
+
+M.columns = {
+  {
+    id = 'name',
+    label = 'Name',
+    sort_key = function(node)
+      return node.label or node.name or ''
+    end,
+  },
+  {
+    id = 'last_modified',
+    label = 'Last Modified',
+    width = 19,
+    default_desc = true,
+    sort_key = function(node)
+      return node.last_modified or node.created or ''
+    end,
+    format = function(node)
+      if node.kind == 'object' then
+        return M.format_iso_timestamp(node.last_modified), 'AwsExplorerMeta'
+      elseif node.kind == 'bucket' and node.created then
+        return M.format_iso_timestamp(node.created), 'AwsExplorerMeta'
+      end
+      return '—', 'Comment'
+    end,
+  },
+  {
+    id = 'size',
+    label = 'Size',
+    width = 9,
+    align = 'right',
+    default_desc = true,
+    sort_key = function(node)
+      return type(node.size) == 'number' and node.size or -1
+    end,
+    format = function(node)
+      if node.kind == 'object' and type(node.size) == 'number' then
+        return icons.format_bytes(node.size), 'AwsExplorerMeta'
+      end
+      return '—', 'Comment'
+    end,
+  },
+  {
+    id = 'storage',
+    label = 'Storage',
+    width = 8,
+    sort_key = function(node)
+      return node.storage_class or ''
+    end,
+    format = function(node)
+      if node.kind == 'object' then
+        return tostring(node.storage_class or 'STANDARD'), 'Comment'
+      end
+      return '—', 'Comment'
+    end,
+  },
+}
+
+function M.pin_top(node)
+  if node.kind == 'bucket' or node.kind == 'prefix' then
+    return 1
+  elseif node.kind == 'object' then
+    return 2
+  end
+  return 3
+end
 
 local function notify(msg, level)
   vim.notify(msg, level or vim.log.levels.INFO, { title = 'AWS Explorer (S3)' })
@@ -528,6 +609,7 @@ local function upload_buffer(buf, bucket, key, drawer)
           vim.bo[buf].modified = false
         end
         notify('Uploaded ' .. uri)
+        M.clear_preview_cache()
         if drawer and drawer.is_open and drawer.is_open() then
           local prefix = key:match('^(.*/)') or ''
           local parent_id = prefix ~= '' and ('s3::prefix::' .. bucket .. '/' .. prefix) or ('s3::bucket::' .. bucket)
@@ -629,6 +711,208 @@ function M.open(node, drawer)
   if node.kind == 'object' then
     M.preview(node, drawer)
   end
+end
+
+-------------------------------------------------------------------------------
+-- In-Panel Bottom Preview (debounced, cached, binary/size guarded)
+-------------------------------------------------------------------------------
+
+local BINARY_EXTS = {
+  parquet = true,
+  gz = true,
+  zip = true,
+  tar = true,
+  tgz = true,
+  bz2 = true,
+  xz = true,
+  zst = true,
+  png = true,
+  jpg = true,
+  jpeg = true,
+  gif = true,
+  webp = true,
+  ico = true,
+  pdf = true,
+  exe = true,
+  bin = true,
+  so = true,
+  dll = true,
+  avro = true,
+  orc = true,
+  mp3 = true,
+  mp4 = true,
+  wav = true,
+}
+
+local preview_cache = {}
+local preview_cache_order = {}
+local PREVIEW_CACHE_MAX = 30
+local preview_timer = nil
+local preview_seq = 0
+
+function M.clear_preview_cache()
+  preview_cache = {}
+  preview_cache_order = {}
+end
+
+local function format_preview_content(content, ft)
+  if ft == 'json' then
+    local trimmed = vim.trim(content or '')
+    if trimmed ~= '' and (trimmed:sub(1, 1) == '{' or trimmed:sub(1, 1) == '[') then
+      if vim.fn.executable('jq') == 1 then
+        local res = vim.system({ 'jq', '.' }, { stdin = trimmed, text = true }):wait()
+        if res.code == 0 and res.stdout and vim.trim(res.stdout) ~= '' then
+          return split_lines(res.stdout)
+        end
+      end
+    end
+  end
+  return split_lines(content)
+end
+
+---@param node table
+---@return boolean ok
+---@return string|nil reason
+function M.is_previewable(node)
+  if not node or node.kind ~= 'object' then
+    return false, 'not an object'
+  end
+  local name = (node.name or node.key or ''):lower()
+  local ext = name:match('%.([^./]+)$') or ''
+  if BINARY_EXTS[ext] then
+    return false, ('Binary file (.%s)'):format(ext)
+  end
+  local max_b = (config.get().s3 and config.get().s3.max_preview_bytes) or (128 * 1024)
+  if type(node.size) == 'number' and node.size > max_b then
+    return false, ('File exceeds %s preview limit (%s)'):format(icons.format_bytes(max_b), icons.format_bytes(node.size))
+  end
+  return true, nil
+end
+
+local function cache_put_preview(key, lines, ft)
+  if not preview_cache[key] then
+    table.insert(preview_cache_order, key)
+    if #preview_cache_order > PREVIEW_CACHE_MAX then
+      local oldest = table.remove(preview_cache_order, 1)
+      preview_cache[oldest] = nil
+    end
+  end
+  preview_cache[key] = { lines = lines, ft = ft }
+end
+
+local function paint_preview(ctx, title, lines, ft)
+  if not (ctx and ctx.preview) then
+    return
+  end
+  pcall(function()
+    ctx.preview:reset()
+    ctx.preview:set_title(title)
+    ctx.preview:set_lines(lines)
+    if ft and ft ~= '' then
+      ctx.preview:highlight({ ft = ft })
+    end
+  end)
+end
+
+function M.preview_in_pane(node, ctx, drawer)
+  if preview_timer then
+    pcall(preview_timer.stop, preview_timer)
+    pcall(preview_timer.close, preview_timer)
+    preview_timer = nil
+  end
+  preview_seq = preview_seq + 1
+  local seq = preview_seq
+
+  if not node then
+    paint_preview(ctx, 'Preview', { '' })
+    return
+  end
+
+  if node.kind == 'bucket' then
+    local cached = drawer and drawer.get_cached and drawer.get_cached(node.id)
+    local lines = {
+      'Bucket:   ' .. node.bucket,
+      'URI:      ' .. s3_uri(node),
+      'Created:  ' .. M.format_iso_timestamp(node.created),
+    }
+    if cached then
+      table.insert(lines, 'Items:    ' .. tostring(#cached) .. ' loaded')
+    end
+    paint_preview(ctx, 'Bucket: ' .. node.bucket, lines)
+    return
+  end
+
+  if node.kind == 'prefix' then
+    local cached = drawer and drawer.get_cached and drawer.get_cached(node.id)
+    local lines = {
+      'Folder:   ' .. node.label,
+      'URI:      ' .. s3_uri(node),
+    }
+    if cached then
+      table.insert(lines, 'Items:    ' .. tostring(#cached) .. ' loaded')
+    end
+    paint_preview(ctx, 'Folder: ' .. node.label, lines)
+    return
+  end
+
+  if node.kind ~= 'object' then
+    paint_preview(ctx, 'Preview', { '' })
+    return
+  end
+
+  local title = node.size and ('%s · %s'):format(node.name, icons.format_bytes(node.size)) or node.name
+  local ok_prev, reason = M.is_previewable(node)
+  if not ok_prev then
+    paint_preview(ctx, title, {
+      reason or 'Cannot preview this file',
+      '',
+      'URI:            ' .. s3_uri(node),
+      'Size:           ' .. (node.size and icons.format_bytes(node.size) or 'unknown'),
+      'Last Modified:  ' .. M.format_iso_timestamp(node.last_modified),
+      'Storage Class:  ' .. tostring(node.storage_class or 'STANDARD'),
+      '',
+      'Press `d` to download, `l` to force open, or `K` for full metadata.',
+    })
+    return
+  end
+
+  local ckey = node.bucket .. '/' .. node.key .. '::' .. tostring(node.etag or node.last_modified or '')
+  if preview_cache[ckey] then
+    local hit = preview_cache[ckey]
+    paint_preview(ctx, title, hit.lines, hit.ft)
+    return
+  end
+
+  paint_preview(ctx, title, { icons.glyphs.loading .. ' Loading preview...' })
+
+  preview_timer = vim.uv.new_timer()
+  preview_timer:start(180, 0, vim.schedule_wrap(function()
+    if preview_timer then
+      pcall(preview_timer.stop, preview_timer)
+      pcall(preview_timer.close, preview_timer)
+      preview_timer = nil
+    end
+    if seq ~= preview_seq then
+      return
+    end
+    cli.run({ 's3', 'cp', s3_uri(node), '-' }, { raw = true }, function(err, content)
+      if seq ~= preview_seq then
+        return
+      end
+      if err then
+        paint_preview(ctx, title, { icons.glyphs.error .. ' ' .. (err.message or tostring(err)) })
+        return
+      end
+      if content:find('\0', 1, true) then
+        paint_preview(ctx, title, { 'Binary content detected — press `d` to download.' })
+        return
+      end
+      local ft = vim.filetype.match({ filename = node.name }) or ''
+      local lines = format_preview_content(content, ft)
+      cache_put_preview(ckey, lines, ft)
+      paint_preview(ctx, title, lines, ft)
+    end)
+  end))
 end
 
 -- ============================================================================

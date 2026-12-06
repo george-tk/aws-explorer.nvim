@@ -154,4 +154,21 @@ T['full S3 CRUD lifecycle against local Floci'] = function()
   end
 end
 
+T['format_iso_timestamp formats S3 ISO-8601 dates to YYYY-MM-DD HH:MM:SS'] = function()
+  assert(s3.format_iso_timestamp('2026-12-06T08:14:22+00:00') == '2026-12-06 08:14:22')
+  assert(s3.format_iso_timestamp('2026-12-06T08:14:22.000Z') == '2026-12-06 08:14:22')
+  assert(s3.format_iso_timestamp(nil) == '—')
+end
+
+T['is_previewable guards binary extensions and oversized files'] = function()
+  local ok1 = s3.is_previewable({ kind = 'object', name = 'manifest.json', size = 200 })
+  assert(ok1 == true, 'small json should be previewable')
+
+  local ok2, r2 = s3.is_previewable({ kind = 'object', name = 'orders.parquet.gz', size = 200 })
+  assert(ok2 == false and r2:find('Binary', 1, true) ~= nil, 'gz should be blocked')
+
+  local ok3, r3 = s3.is_previewable({ kind = 'object', name = 'huge.csv', size = 500 * 1024 })
+  assert(ok3 == false and r3:find('limit', 1, true) ~= nil, 'file > 128KB should be blocked')
+end
+
 return T
