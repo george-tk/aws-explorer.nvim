@@ -283,6 +283,12 @@ aws logs put-log-events --log-group-name "/ec2/nginx-access" --log-stream-name "
   "timestamp=$((now_ms - 50000)),message=2026-12-06T21:40:50Z WARN [nginx] Slow upstream response on /api/v1/checkout (1.42s)" \
   "timestamp=$((now_ms - 20000)),message=2026-12-06T21:41:20Z ERROR [nginx] 502 Bad Gateway connecting to 10.0.1.42:8080" >/dev/null 2>&1 || true
 
+mklog "/app/billing-worker" "worker-01" "30"
+aws logs put-log-events --log-group-name "/app/billing-worker" --log-stream-name "worker-01" --log-events \
+  "timestamp=$((now_ms - 95000)),message=2026-12-07 15:01:02|INFO|billing|Invoice inv-401 settled for GBP 42.00" \
+  "timestamp=$((now_ms - 65000)),message=2026-12-07 15:01:32|WARN|billing|Retry webhook delivery for inv-402" \
+  "timestamp=$((now_ms - 35000)),message=2026-12-07 15:02:02|ERROR|billing|Stripe payout timeout on inv-403" >/dev/null 2>&1 || true
+
 aws cloudwatch put-metric-alarm \
   --alarm-name "web-prod-01-high-cpu" \
   --alarm-description "CPU above 70% on web-prod-01" \

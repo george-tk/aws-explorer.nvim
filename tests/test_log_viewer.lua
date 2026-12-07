@@ -20,14 +20,69 @@ T['parse_lines auto-detects JSON/NDJSON and promotes standard + top extra column
   eq(parsed.rows[2].fields.orderId, 'ord-2')
 
   local col_ids = {}
-  for _, c in ipairs(parsed.columns) do
+  for _, c in ipairs(parsed.field_columns) do
     table.insert(col_ids, c.id)
   end
   assert(vim.tbl_contains(col_ids, 'timestamp'))
   assert(vim.tbl_contains(col_ids, 'level'))
-  assert(vim.tbl_contains(col_ids, 'source'))
   assert(vim.tbl_contains(col_ids, 'field:orderId'))
   assert(vim.tbl_contains(col_ids, 'message'))
+end
+
+T['parse_lines unwraps stringified/embedded JSON bodies and flattens nested fields'] = function()
+  local parsed = lv.parse_lines({
+    '{"timestamp":"2026-12-07T15:01:02Z","level":"INFO","body":"{\\"orderId\\":\\"ord-1\\",\\"user\\":{\\"id\\":42},\\"status\\":\\"PAID\\"}"}',
+    '2026-12-07T15:01:05Z ERROR [orders] {"orderId":"ord-2","user":{"id":99},"status":"FAILED","reason":"timeout"}',
+  })
+  eq(parsed.format, 'json')
+  eq(#parsed.rows, 2)
+  eq(parsed.rows[1].fields.orderId, 'ord-1')
+  eq(parsed.rows[1].fields['user.id'], '42')
+  eq(parsed.rows[2].fields.reason, 'timeout')
+  eq(parsed.rows[2].level, 'ERROR')
+
+  -- Combined fields view renders union columns with em-dash for missing optional field
+  local lines = lv.render({
+    title = 'Logs',
+    view_mode = 'fields',
+    level_idx = 1,
+    filter_query = '',
+    parsed = parsed,
+    filtered_rows = parsed.rows,
+  }, 120)
+  local joined = table.concat(lines, '\n')
+  assert(joined:find('orderId', 1, true) ~= nil)
+  assert(joined:find('reason', 1, true) ~= nil)
+  assert(joined:find('—', 1, true) ~= nil, 'missing optional field should render as em-dash')
+end
+
+T['parse_lines auto-detects pipe and quoted CSV delimiters and exports RFC-4180 CSV'] = function()
+  local pipe_parsed = lv.parse_lines({
+    '2026-12-07 15:01:02|INFO|billing|Invoice settled',
+    '2026-12-07 15:01:05|ERROR|billing|Stripe timeout',
+    '2026-12-07 15:01:09|WARN|billing|Retry 1',
+  })
+  eq(pipe_parsed.format, 'pipe')
+  eq(#pipe_parsed.rows, 3)
+  eq(pipe_parsed.rows[1].timestamp, '2026-12-07 15:01:02')
+  eq(pipe_parsed.rows[2].level, 'ERROR')
+  eq(pipe_parsed.rows[2].fields['Col 3'], 'billing')
+  eq(pipe_parsed.rows[2].message, 'Stripe timeout')
+
+  local csv_parsed = lv.parse_lines({
+    '2026-12-07 15:01:02,INFO,"hello, world"',
+    '2026-12-07 15:01:05,ERROR,"failed, ""hard"""',
+    '2026-12-07 15:01:09,WARN,"ok, done"',
+  })
+  eq(csv_parsed.format, 'csv')
+  eq(csv_parsed.rows[1].message, 'hello, world')
+  eq(csv_parsed.rows[2].message, 'failed, "hard"')
+
+  local csv_out = lv.to_csv(csv_parsed.field_columns, csv_parsed.rows)
+  eq(#csv_out, 4) -- header + 3 rows
+  assert(csv_out[1]:find('Timestamp,Level,Message', 1, true) ~= nil)
+  assert(csv_out[2]:find('"hello, world"', 1, true) ~= nil, 'CSV export must quote fields containing commas')
+  assert(csv_out[3]:find('"failed, ""hard"""', 1, true) ~= nil, 'CSV export must escape double quotes')
 end
 
 T['parse_lines auto-detects logfmt key=value with quoted strings'] = function()
