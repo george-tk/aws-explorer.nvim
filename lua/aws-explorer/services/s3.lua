@@ -36,23 +36,6 @@ function M.format_iso_timestamp(iso)
   return iso:sub(1, 19)
 end
 
---- Format an object byte size with a subtle 5-block bar scaled against sibling max.
----@param bytes number
----@param max_bytes? number
----@return string
-function M.format_size_bar(bytes, max_bytes)
-  local txt = icons.format_bytes(bytes)
-  if type(max_bytes) ~= 'number' or max_bytes <= 0 then
-    return txt
-  end
-  local filled = math.max(1, math.min(5, math.floor((bytes / max_bytes) * 5 + 0.5)))
-  if bytes == 0 then
-    filled = 0
-  end
-  local bar = string.rep('█', filled) .. string.rep('░', 5 - filled)
-  return string.format('%s %8s', bar, txt)
-end
-
 M.columns = {
   {
     id = 'name',
@@ -81,7 +64,7 @@ M.columns = {
   {
     id = 'size',
     label = 'Size',
-    width = 14,
+    width = 9,
     align = 'right',
     default_desc = true,
     sort_key = function(node)
@@ -89,7 +72,7 @@ M.columns = {
     end,
     format = function(node)
       if node.kind == 'object' and type(node.size) == 'number' then
-        return M.format_size_bar(node.size, node.max_sibling_size), 'AwsExplorerMeta'
+        return icons.format_bytes(node.size), 'AwsExplorerMeta'
       end
       return '—', 'Comment'
     end,
@@ -203,21 +186,9 @@ local function build_list_nodes(bucket, prefix, parent_id, data)
       table.insert(nodes, make_prefix_node(bucket, p.Prefix))
     end
   end
-  local max_size = 0
   for _, obj in ipairs(data.Contents or {}) do
     if obj.Key and obj.Key ~= prefix then
-      local onode = make_object_node(bucket, obj)
-      if type(onode.size) == 'number' and onode.size > max_size then
-        max_size = onode.size
-      end
-      table.insert(nodes, onode)
-    end
-  end
-  if max_size > 0 then
-    for _, n in ipairs(nodes) do
-      if n.kind == 'object' then
-        n.max_sibling_size = max_size
-      end
+      table.insert(nodes, make_object_node(bucket, obj))
     end
   end
   if data.IsTruncated and data.NextContinuationToken then

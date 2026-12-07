@@ -961,12 +961,14 @@ function M.render(view, total_width)
     return lines, spans, row_map
   end
 
-  local hist = M.build_histogram(view.filtered_rows, math.min(36, math.max(10, width - 32)))
-  if hist then
-    local h_lidx = #lines
-    table.insert(lines, hist.text)
-    for _, sp in ipairs(hist.spans) do
-      table.insert(spans, { line = h_lidx, start_col = sp.start_col, end_col = sp.end_col, hl = sp.hl })
+  if #view.filtered_rows >= 5 then
+    local hist = M.build_histogram(view.filtered_rows, math.min(36, math.max(10, width - 32)))
+    if hist then
+      local h_lidx = #lines
+      table.insert(lines, hist.text)
+      for _, sp in ipairs(hist.spans) do
+        table.insert(spans, { line = h_lidx, start_col = sp.start_col, end_col = sp.end_col, hl = sp.hl })
+      end
     end
   end
 

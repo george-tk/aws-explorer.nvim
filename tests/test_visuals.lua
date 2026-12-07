@@ -2,7 +2,6 @@ local card = require('aws-explorer.ui.card')
 local drawer = require('aws-explorer.ui.drawer')
 local metrics = require('aws-explorer.ui.metrics')
 local lv = require('aws-explorer.ui.log_viewer')
-local s3 = require('aws-explorer.services.s3')
 
 local T = {}
 
@@ -63,7 +62,7 @@ T['metrics gauge_bar and Braille threshold line render cleanly'] = function()
   assert(joined:find('┄', 1, true) ~= nil, 'expected horizontal threshold line ┄')
 end
 
-T['log_viewer.build_histogram counts error/warn spikes and s3.format_size_bar scales proportionally'] = function()
+T['log_viewer.build_histogram counts error and warn spikes'] = function()
   local parsed = lv.parse_lines({
     '2026-12-07T15:01:01Z INFO [api] ok',
     '2026-12-07T15:01:02Z WARN [api] slow',
@@ -74,11 +73,6 @@ T['log_viewer.build_histogram counts error/warn spikes and s3.format_size_bar sc
   eq(hist.err_count, 1)
   eq(hist.warn_count, 1)
   assert(hist.text:find('Activity:', 1, true) ~= nil)
-
-  local full = s3.format_size_bar(1024 * 1024, 1024 * 1024)
-  local half = s3.format_size_bar(512 * 1024, 1024 * 1024)
-  assert(full:find('█████', 1, true) ~= nil, 'max sibling should render full 5-block bar')
-  assert(half:find('█', 1, true) ~= nil and half:find('░', 1, true) ~= nil, 'half sibling should render partial bar')
 end
 
 return T
