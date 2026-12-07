@@ -286,6 +286,20 @@ local function build_x_axis_labels(axis_w, chart_cols, start_epoch, end_epoch)
   return string.rep(' ', axis_w + 1) .. table.concat(buf)
 end
 
+--- Render a compact horizontal percentage gauge bar like `[███████░░░]`.
+---@param pct number|nil
+---@param width? integer
+---@return string
+function M.gauge_bar(pct, width)
+  if type(pct) ~= 'number' then
+    return ''
+  end
+  width = width or 10
+  local clamped = math.max(0, math.min(100, pct))
+  local filled = math.floor((clamped / 100) * width + 0.5)
+  return '[' .. string.rep('█', filled) .. string.rep('░', width - filled) .. ']'
+end
+
 --- Render a high-resolution Unicode Braille (2x4 sub-pixel) line chart.
 --- When `opts.timestamps`, `opts.start_epoch`, and `opts.end_epoch` are provided,
 --- datapoints are plotted at their true horizontal time position (leaving empty windows blank).
@@ -326,6 +340,9 @@ function M.braille_chart(values, opts)
       max_v = hi
     end
   end
+  if type(opts.threshold) == 'number' and opts.threshold > max_v then
+    max_v = opts.threshold
+  end
   if max_v <= min_v then
     local eps = math.max(math.abs(min_v) * 0.1, 1)
     max_v = min_v + eps
@@ -336,6 +353,11 @@ function M.braille_chart(values, opts)
   local function val_to_dot(v)
     local norm = math.max(0, math.min(1, (v - min_v) / range))
     return math.floor((1 - norm) * (dot_h - 1) + 0.5)
+  end
+
+  local thresh_row = nil
+  if type(opts.threshold) == 'number' and opts.threshold >= min_v and opts.threshold <= max_v then
+    thresh_row = math.floor(val_to_dot(opts.threshold) / 4)
   end
 
   local grid = {}
@@ -495,7 +517,11 @@ function M.braille_chart(values, opts)
 
     local chars = {}
     for c = 1, chart_cols do
-      table.insert(chars, vim.fn.nr2char(BRAILLE_BASE + grid[c][r]))
+      if grid[c][r] == 0 and thresh_row ~= nil and r == thresh_row then
+        table.insert(chars, '┄')
+      else
+        table.insert(chars, vim.fn.nr2char(BRAILLE_BASE + grid[c][r]))
+      end
     end
     local plot = table.concat(chars)
     local line = y_lbl .. sep .. plot
@@ -503,7 +529,8 @@ function M.braille_chart(values, opts)
     table.insert(lines, line)
 
     table.insert(spans, { line = lidx, start_col = 0, end_col = #y_lbl + #sep, hl = 'AwsMetricsAxis' })
-    table.insert(spans, { line = lidx, start_col = #y_lbl + #sep, end_col = #line, hl = has_data and hl or 'AwsMetricsAxis' })
+    local plot_hl = (thresh_row ~= nil and r == thresh_row and not has_data) and 'AwsMetricsWarn' or (has_data and hl or 'AwsMetricsAxis')
+    table.insert(spans, { line = lidx, start_col = #y_lbl + #sep, end_col = #line, hl = plot_hl })
   end
 
   -- Bottom X-axis line
@@ -772,6 +799,14 @@ function M.render_grid(view, total_width)
     local stats = M.summarize(vals)
     local hl = pick_series_hl(s, stats)
     local latest_s = M.format_value(stats.latest, s.unit)
+    local header_val = latest_s
+    if s.unit == '%' and stats.latest ~= nil then
+      header_val = M.gauge_bar(stats.latest, 10) .. ' ' .. latest_s
+    end
+    local thresh = s.warn_above or s.err_above
+    if type(thresh) == 'number' then
+      header_val = header_val .. (' (thresh %s)'):format(M.format_value(thresh, s.unit))
+    end
     local footer = stats.count > 0
         and ('latest %s  ·  avg %s  ·  max %s  ·  min %s  (%d pts)'):format(
           latest_s,
@@ -787,10 +822,11 @@ function M.render_grid(view, total_width)
       start_epoch = view.start_epoch,
       end_epoch = view.end_epoch,
       period = win_cfg.period,
+      threshold = thresh,
       width = chart_w,
       height = 5,
       title = s.label or s.metric,
-      value_str = latest_s,
+      value_str = header_val,
       footer = footer,
       unit = s.unit,
       min = s.min,

@@ -5,6 +5,7 @@ local icons = require('aws-explorer.ui.icons')
 local popup = require('aws-explorer.ui.popup')
 local inline_input = require('aws-explorer.ui.inline_input')
 local json_ui = require('aws-explorer.ui.json')
+local card = require('aws-explorer.ui.card')
 
 local M = {
   id = 's3',
@@ -35,6 +36,23 @@ function M.format_iso_timestamp(iso)
   return iso:sub(1, 19)
 end
 
+--- Format an object byte size with a subtle 5-block bar scaled against sibling max.
+---@param bytes number
+---@param max_bytes? number
+---@return string
+function M.format_size_bar(bytes, max_bytes)
+  local txt = icons.format_bytes(bytes)
+  if type(max_bytes) ~= 'number' or max_bytes <= 0 then
+    return txt
+  end
+  local filled = math.max(1, math.min(5, math.floor((bytes / max_bytes) * 5 + 0.5)))
+  if bytes == 0 then
+    filled = 0
+  end
+  local bar = string.rep('█', filled) .. string.rep('░', 5 - filled)
+  return string.format('%s %8s', bar, txt)
+end
+
 M.columns = {
   {
     id = 'name',
@@ -63,7 +81,7 @@ M.columns = {
   {
     id = 'size',
     label = 'Size',
-    width = 9,
+    width = 14,
     align = 'right',
     default_desc = true,
     sort_key = function(node)
@@ -71,7 +89,7 @@ M.columns = {
     end,
     format = function(node)
       if node.kind == 'object' and type(node.size) == 'number' then
-        return icons.format_bytes(node.size), 'AwsExplorerMeta'
+        return M.format_size_bar(node.size, node.max_sibling_size), 'AwsExplorerMeta'
       end
       return '—', 'Comment'
     end,
@@ -185,9 +203,21 @@ local function build_list_nodes(bucket, prefix, parent_id, data)
       table.insert(nodes, make_prefix_node(bucket, p.Prefix))
     end
   end
+  local max_size = 0
   for _, obj in ipairs(data.Contents or {}) do
     if obj.Key and obj.Key ~= prefix then
-      table.insert(nodes, make_object_node(bucket, obj))
+      local onode = make_object_node(bucket, obj)
+      if type(onode.size) == 'number' and onode.size > max_size then
+        max_size = onode.size
+      end
+      table.insert(nodes, onode)
+    end
+  end
+  if max_size > 0 then
+    for _, n in ipairs(nodes) do
+      if n.kind == 'object' then
+        n.max_sibling_size = max_size
+      end
     end
   end
   if data.IsTruncated and data.NextContinuationToken then
@@ -800,14 +830,70 @@ local function cache_put_preview(key, lines, ft)
   preview_cache[key] = { lines = lines, ft = ft }
 end
 
+local S3_LOG_NS = vim.api.nvim_create_namespace('aws_explorer_s3_log_preview')
+
 local function paint_preview(ctx, title, lines, ft)
   if not (ctx and ctx.preview) then
     return
   end
   pcall(function()
+    local pbuf = ctx.preview.win and ctx.preview.win.buf
+    if pbuf and vim.api.nvim_buf_is_valid(pbuf) then
+      local ok_csv, csvview = pcall(require, 'csvview')
+      if ok_csv and csvview.is_enabled and csvview.is_enabled(pbuf) then
+        pcall(csvview.disable, pbuf)
+      end
+      vim.api.nvim_buf_clear_namespace(pbuf, S3_LOG_NS, 0, -1)
+    end
+
+    if ft == 'log' or ft == 'jsonl' or ft == 'ndjson' then
+      local lv = require('aws-explorer.ui.log_viewer')
+      local parsed = lv.parse_lines(lines)
+      local pwin = ctx.preview.win and ctx.preview.win.win
+      local pw = (pwin and vim.api.nvim_win_is_valid(pwin)) and (vim.api.nvim_win_get_width(pwin) - 2) or 90
+      local rlines, rspans = lv.render({
+        title = title,
+        view_mode = 'fields',
+        level_idx = 1,
+        filter_query = '',
+        parsed = parsed,
+        filtered_rows = parsed.rows,
+      }, pw)
+      ctx.preview:reset()
+      ctx.preview:set_title(title .. ' · structured')
+      ctx.preview:set_lines(rlines)
+      pbuf = ctx.preview.win and ctx.preview.win.buf
+      if pbuf and vim.api.nvim_buf_is_valid(pbuf) then
+        for _, sp in ipairs(rspans) do
+          pcall(vim.api.nvim_buf_set_extmark, pbuf, S3_LOG_NS, sp.line, sp.start_col, {
+            end_col = sp.end_col,
+            hl_group = sp.hl,
+          })
+        end
+      end
+      return
+    end
+
     ctx.preview:reset()
     ctx.preview:set_title(title)
     ctx.preview:set_lines(lines)
+    pbuf = ctx.preview.win and ctx.preview.win.buf
+    if ft == 'csv' or ft == 'tsv' then
+      if pbuf and vim.api.nvim_buf_is_valid(pbuf) then
+        vim.bo[pbuf].filetype = ft
+        local ok_csv, csvview = pcall(require, 'csvview')
+        if ok_csv and csvview.enable then
+          pcall(csvview.enable, pbuf)
+          return
+        end
+      end
+    elseif ft == 'markdown' then
+      if pbuf and vim.api.nvim_buf_is_valid(pbuf) then
+        vim.bo[pbuf].filetype = 'markdown'
+      end
+      ctx.preview:highlight({ ft = 'markdown' })
+      return
+    end
     if ft and ft ~= '' then
       ctx.preview:highlight({ ft = ft })
     end
@@ -838,7 +924,7 @@ function M.preview_in_pane(node, ctx, drawer)
     if cached then
       table.insert(lines, 'Items:    ' .. tostring(#cached) .. ' loaded')
     end
-    paint_preview(ctx, 'Bucket: ' .. node.bucket, lines)
+    card.paint(ctx, 'Bucket: ' .. node.bucket, lines)
     return
   end
 
@@ -851,7 +937,7 @@ function M.preview_in_pane(node, ctx, drawer)
     if cached then
       table.insert(lines, 'Items:    ' .. tostring(#cached) .. ' loaded')
     end
-    paint_preview(ctx, 'Folder: ' .. node.label, lines)
+    card.paint(ctx, 'Folder: ' .. node.label, lines)
     return
   end
 
@@ -863,15 +949,14 @@ function M.preview_in_pane(node, ctx, drawer)
   local title = node.size and ('%s · %s'):format(node.name, icons.format_bytes(node.size)) or node.name
   local ok_prev, reason = M.is_previewable(node)
   if not ok_prev then
-    paint_preview(ctx, title, {
-      reason or 'Cannot preview this file',
-      '',
+    card.paint(ctx, title, {
+      'Status:         ' .. (reason or 'Cannot preview this file'),
       'URI:            ' .. s3_uri(node),
       'Size:           ' .. (node.size and icons.format_bytes(node.size) or 'unknown'),
       'Last Modified:  ' .. M.format_iso_timestamp(node.last_modified),
       'Storage Class:  ' .. tostring(node.storage_class or 'STANDARD'),
       '',
-      'Press `d` to download, `l` to force open, or `K` for full metadata.',
+      'Keys: [d] Download  [O] Open in editor  [K] Raw JSON metadata',
     })
     return
   end

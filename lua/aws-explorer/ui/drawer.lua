@@ -50,6 +50,9 @@ local refresh_picker_view
 local function setup_highlights()
   local defs = {
     AwsExplorerWinbar = { link = 'Title', default = true },
+    AwsExplorerEnvProd = { link = 'DiagnosticError', default = true },
+    AwsExplorerEnvStaging = { link = 'DiagnosticWarn', default = true },
+    AwsExplorerEnvDev = { link = 'DiagnosticOk', default = true },
     AwsExplorerLocalBadge = { link = 'DiagnosticOk', default = true },
     AwsExplorerReadOnlyBadge = { link = 'DiagnosticWarn', default = true },
     AwsExplorerPickWinbar = { link = 'DiagnosticWarn', default = true },
@@ -194,6 +197,31 @@ local function apply_panel_width(picker)
   end
 end
 
+--- Classify the active AWS target into a Prod / Staging / Dev winbar highlight.
+---@param ctx table
+---@return string hl
+---@return string|nil tag
+function M.env_badge_hl(ctx)
+  ctx = ctx or {}
+  if ctx.is_local or (ctx.endpoint_url and ctx.endpoint_url ~= '') then
+    return 'AwsExplorerEnvDev', 'LOCAL'
+  end
+  local name = tostring(ctx.sso_account_name or ctx.display_name or ctx.profile or ''):lower()
+  if name:find('nonprod', 1, true) or name:find('non%-prod') or name:find('preprod', 1, true) or name:find('pre%-prod') then
+    return 'AwsExplorerEnvStaging', 'STG'
+  end
+  if name:find('prod', 1, true) or name:find('production', 1, true) then
+    return 'AwsExplorerEnvProd', 'PROD'
+  end
+  if name:find('stag', 1, true) or name:find('uat', 1, true) or name:find('qa', 1, true) then
+    return 'AwsExplorerEnvStaging', 'STG'
+  end
+  if name:find('dev', 1, true) or name:find('sandbox', 1, true) or name:find('test', 1, true) then
+    return 'AwsExplorerEnvDev', 'DEV'
+  end
+  return 'AwsExplorerWinbar', nil
+end
+
 local function build_winbar(override_title, picker)
   local cur_w = current_panel_width(picker)
   local tgt_w = target_panel_width()
@@ -239,6 +267,7 @@ local function build_winbar(override_title, picker)
     elseif ctx.read_only then
       badge = ' 󰌾'
     end
+    local env_hl = M.env_badge_hl(ctx)
     hdr_cols[1].label = ('%s %s (%s · %s%s)'):format(
       col_svc.root_node().icon or icons.glyphs.aws,
       col_svc.name,
@@ -246,7 +275,11 @@ local function build_winbar(override_title, picker)
       region,
       badge
     )
-    return table_picker.format_header(hdr_cols, widths, ss)
+    local hdr = table_picker.format_header(hdr_cols, widths, ss)
+    if env_hl ~= 'AwsExplorerWinbar' then
+      return hdr:gsub('%%#AwsExplorerWinbar#', '%%#' .. env_hl .. '#', 1)
+    end
+    return hdr
   end
   local badge = ''
   if ctx.endpoint_url and ctx.endpoint_url ~= '' then
@@ -254,6 +287,7 @@ local function build_winbar(override_title, picker)
   elseif ctx.read_only then
     badge = ' %#AwsExplorerReadOnlyBadge#󰌾%*'
   end
+  local env_hl = M.env_badge_hl(ctx)
   local raw_name = ctx.display_name or ctx.profile or 'default'
   local region = ctx.region or 'unset'
   local svc = active_service and services.get(active_service) or nil
@@ -265,7 +299,8 @@ local function build_winbar(override_title, picker)
   end
   local prof = left_text:gsub('%%', '%%%%')
   local safe_region = region:gsub('%%', '%%%%')
-  return ('%%#AwsExplorerWinbar# %s %s %%<%%=%%#AwsExplorerMeta#%s%%*%s '):format(
+  return ('%%#%s# %s %s %%<%%=%%#AwsExplorerMeta#%s%%*%s '):format(
+    env_hl,
     left_icon,
     prof,
     safe_region,

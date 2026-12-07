@@ -840,6 +840,93 @@ local function header_lines(view, total_w)
   }
 end
 
+local HIST_BLOCKS = { '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█' }
+local FALLBACK_COL_HLS = { 'Identifier', 'String', 'Number', 'Type', 'Constant', 'Special', 'Function' }
+
+local function rainbow_col_hl(col_idx)
+  local csv_hl = 'CsvViewCol' .. tostring((col_idx - 1) % 9)
+  if vim.fn.hlexists(csv_hl) == 1 then
+    return csv_hl
+  end
+  return FALLBACK_COL_HLS[((col_idx - 1) % #FALLBACK_COL_HLS) + 1]
+end
+
+--- Build a 1-line log volume + error spike histogram strip across loaded rows.
+---@param rows table[]
+---@param max_buckets? integer
+---@return { text: string, spans: table[], err_count: integer, warn_count: integer }|nil
+function M.build_histogram(rows, max_buckets)
+  if type(rows) ~= 'table' or #rows == 0 then
+    return nil
+  end
+  local bucket_cnt = math.max(8, math.min(max_buckets or 32, #rows))
+  local buckets = {}
+  for b = 1, bucket_cnt do
+    buckets[b] = { count = 0, max_rank = 0 }
+  end
+  local err_count, warn_count = 0, 0
+  for i, r in ipairs(rows) do
+    local rank = r.level_rank or 0
+    if rank >= 4 then
+      err_count = err_count + 1
+    elseif rank == 3 then
+      warn_count = warn_count + 1
+    end
+    local b = math.floor(((i - 1) / #rows) * bucket_cnt) + 1
+    b = math.max(1, math.min(bucket_cnt, b))
+    buckets[b].count = buckets[b].count + 1
+    if rank > buckets[b].max_rank then
+      buckets[b].max_rank = rank
+    end
+  end
+
+  local peak = 1
+  for b = 1, bucket_cnt do
+    if buckets[b].count > peak then
+      peak = buckets[b].count
+    end
+  end
+
+  local prefix = ' Activity: '
+  local chars = { prefix }
+  local spans = { { start_col = 0, end_col = #prefix, hl = 'AwsLogHeader' } }
+  local byte_pos = #prefix
+
+  for b = 1, bucket_cnt do
+    local cnt = buckets[b].count
+    local ch
+    if cnt == 0 then
+      ch = ' '
+    else
+      local idx = math.max(1, math.min(#HIST_BLOCKS, math.floor((cnt / peak) * (#HIST_BLOCKS - 1) + 0.5) + 1))
+      ch = HIST_BLOCKS[idx]
+    end
+    table.insert(chars, ch)
+    local hl = 'AwsLogInfo'
+    if buckets[b].max_rank >= 4 then
+      hl = 'AwsLogError'
+    elseif buckets[b].max_rank == 3 then
+      hl = 'AwsLogWarn'
+    elseif cnt == 0 then
+      hl = 'AwsLogTs'
+    end
+    table.insert(spans, { start_col = byte_pos, end_col = byte_pos + #ch, hl = hl })
+    byte_pos = byte_pos + #ch
+  end
+
+  local summary = ('  (%d err · %d warn)'):format(err_count, warn_count)
+  table.insert(chars, summary)
+  local sum_hl = err_count > 0 and 'AwsLogError' or (warn_count > 0 and 'AwsLogWarn' or 'AwsLogHeader')
+  table.insert(spans, { start_col = byte_pos, end_col = byte_pos + #summary, hl = sum_hl })
+
+  return {
+    text = table.concat(chars),
+    spans = spans,
+    err_count = err_count,
+    warn_count = warn_count,
+  }
+end
+
 --- Render parsed logs into lines, highlight spans, and line->row index map.
 ---@param view table
 ---@param total_width? integer
@@ -872,6 +959,15 @@ function M.render(view, total_width)
   if #view.filtered_rows == 0 then
     table.insert(lines, ' (no matching log events)')
     return lines, spans, row_map
+  end
+
+  local hist = M.build_histogram(view.filtered_rows, math.min(36, math.max(10, width - 32)))
+  if hist then
+    local h_lidx = #lines
+    table.insert(lines, hist.text)
+    for _, sp in ipairs(hist.spans) do
+      table.insert(spans, { line = h_lidx, start_col = sp.start_col, end_col = sp.end_col, hl = sp.hl })
+    end
   end
 
   if view.view_mode == 'raw' then
@@ -964,6 +1060,8 @@ function M.render(view, total_width)
         end
       elseif raw_v == '—' then
         table.insert(col_spans, { s = byte_pos, e = byte_pos + #cell, hl = 'AwsLogTs' })
+      elseif c.field and view.view_mode == 'fields' then
+        table.insert(col_spans, { s = byte_pos, e = byte_pos + #cell, hl = rainbow_col_hl(i) })
       elseif c.id == 'message' and (r.level_rank or 0) >= 3 then
         local lhl = level_hl(r.level)
         if lhl then
@@ -1177,29 +1275,53 @@ local function create_controller(buf, win, opts)
   bind('K', inspect_row)
 
   bind('s', function()
-    vim.ui.select({ 'Export inferred table as CSV (.csv)', 'Save raw log (.log)' }, { prompt = 'Save / Export logs' }, function(choice)
-      if not choice then
-        return
-      end
-      local is_csv = choice:find('CSV', 1, true) ~= nil
-      local default_path = vim.fn.getcwd() .. (is_csv and '/cloudwatch_logs.csv' or '/cloudwatch.log')
-      vim.ui.input({ prompt = 'Output path: ', default = default_path }, function(path)
-        if not path or vim.trim(path) == '' then
+    vim.ui.select(
+      { 'Open inferred table in csvview.nvim', 'Export inferred table as CSV (.csv)', 'Save raw log (.log)' },
+      { prompt = 'Save / Export logs' },
+      function(choice)
+        if not choice then
           return
         end
-        local out
-        if is_csv then
-          out = M.to_csv(active_columns(view), view.filtered_rows)
-        else
-          out = {}
-          for _, r in ipairs(view.filtered_rows) do
-            table.insert(out, r.timestamp ~= '' and (r.timestamp .. ' ' .. r.raw) or r.raw)
+        if choice:find('csvview', 1, true) then
+          local csv_lines = M.to_csv(active_columns(view), view.filtered_rows)
+          local ok_d, drawer = pcall(require, 'aws-explorer.ui.drawer')
+          local target_win = ok_d and drawer.editing_window() or vim.api.nvim_get_current_win()
+          local cbuf = vim.api.nvim_create_buf(false, true)
+          vim.bo[cbuf].buftype = 'nofile'
+          vim.bo[cbuf].bufhidden = 'wipe'
+          vim.bo[cbuf].swapfile = false
+          vim.api.nvim_buf_set_lines(cbuf, 0, -1, false, csv_lines)
+          vim.bo[cbuf].filetype = 'csv'
+          vim.bo[cbuf].modifiable = false
+          vim.api.nvim_set_current_win(target_win)
+          vim.api.nvim_win_set_buf(target_win, cbuf)
+          local ok_csv, csvview = pcall(require, 'csvview')
+          if ok_csv and csvview.enable then
+            pcall(csvview.enable, cbuf)
           end
+          vim.keymap.set('n', 'q', '<cmd>close<cr>', { buffer = cbuf, silent = true, nowait = true })
+          return
         end
-        vim.fn.writefile(out, vim.fn.expand(vim.trim(path)))
-        vim.notify(('Exported %d lines to %s'):format(#out, path), vim.log.levels.INFO, { title = 'AWS Explorer' })
-      end)
-    end)
+        local is_csv = choice:find('CSV', 1, true) ~= nil
+        local default_path = vim.fn.getcwd() .. (is_csv and '/cloudwatch_logs.csv' or '/cloudwatch.log')
+        vim.ui.input({ prompt = 'Output path: ', default = default_path }, function(path)
+          if not path or vim.trim(path) == '' then
+            return
+          end
+          local out
+          if is_csv then
+            out = M.to_csv(active_columns(view), view.filtered_rows)
+          else
+            out = {}
+            for _, r in ipairs(view.filtered_rows) do
+              table.insert(out, r.timestamp ~= '' and (r.timestamp .. ' ' .. r.raw) or r.raw)
+            end
+          end
+          vim.fn.writefile(out, vim.fn.expand(vim.trim(path)))
+          vim.notify(('Exported %d lines to %s'):format(#out, path), vim.log.levels.INFO, { title = 'AWS Explorer' })
+        end)
+      end
+    )
   end)
 
   if view.streaming then

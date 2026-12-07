@@ -6,6 +6,7 @@ local popup = require('aws-explorer.ui.popup')
 local inline_input = require('aws-explorer.ui.inline_input')
 local buffer_editor = require('aws-explorer.ui.buffer_editor')
 local json_ui = require('aws-explorer.ui.json')
+local card = require('aws-explorer.ui.card')
 
 local M = {
   id = 'secretsmanager',
@@ -476,13 +477,15 @@ local function paint_preview(ctx, title, lines, ft)
   if not (ctx and ctx.preview) then
     return
   end
+  if not ft or ft == '' then
+    card.paint(ctx, title, lines)
+    return
+  end
   pcall(function()
     ctx.preview:reset()
     ctx.preview:set_title(title)
     ctx.preview:set_lines(lines)
-    if ft and ft ~= '' then
-      ctx.preview:highlight({ ft = ft })
-    end
+    ctx.preview:highlight({ ft = ft })
   end)
 end
 

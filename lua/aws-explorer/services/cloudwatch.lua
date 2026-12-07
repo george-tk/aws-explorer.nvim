@@ -6,6 +6,7 @@ local json_ui = require('aws-explorer.ui.json')
 local buffer_editor = require('aws-explorer.ui.buffer_editor')
 local metrics_ui = require('aws-explorer.ui.metrics')
 local log_viewer = require('aws-explorer.ui.log_viewer')
+local card = require('aws-explorer.ui.card')
 
 local M = {
   id = 'cloudwatch',
@@ -482,13 +483,15 @@ local function paint_preview(ctx, title, lines, ft)
   if not (ctx and ctx.preview) then
     return
   end
+  if not ft or ft == '' then
+    card.paint(ctx, title, lines)
+    return
+  end
   pcall(function()
     ctx.preview:reset()
     ctx.preview:set_title(title)
     ctx.preview:set_lines(lines)
-    if ft and ft ~= '' then
-      ctx.preview:highlight({ ft = ft })
-    end
+    ctx.preview:highlight({ ft = ft })
   end)
 end
 
