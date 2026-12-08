@@ -235,7 +235,7 @@ local function build_winbar(override_title, picker)
       end
     end
     local safe = label:gsub('%%', '%%%%')
-    return ('%%#AwsExplorerPickWinbar# %s %%<%%= l · Esc %%*'):format(safe)
+    return ('%%#AwsExplorerPickWinbar# %s %%<%%= l / CR · Esc %%*'):format(safe)
   end
   local ctx = state.context()
   if search_mode then
@@ -1838,9 +1838,6 @@ function M.open(service_id)
     end
 
     if pick_session then
-      if from_cr then
-        return
-      end
       local item = picker:current()
       local node = item and item.node
       if not node or node.kind == 'loading' or node.kind == 'error' or node.kind == 'empty' then
@@ -2435,7 +2432,7 @@ function M.pick_local(opts)
         input = {
           keys = {
             ['<Esc>'] = { 'local_close_search', mode = { 'i', 'n' } },
-            ['<CR>'] = { 'local_noop', mode = { 'i', 'n' } },
+            ['<CR>'] = { 'local_l', mode = { 'i', 'n' } },
             ['<C-x>'] = { 'select_and_next', mode = { 'i', 'n' } },
             ['<M-j>'] = { 'list_down', mode = { 'i', 'n' } },
             ['<M-k>'] = { 'list_up', mode = { 'i', 'n' } },
@@ -2459,7 +2456,7 @@ function M.pick_local(opts)
             ['/'] = 'local_search',
             ['i'] = 'local_search',
             ['<C-x>'] = 'select_and_next',
-            ['<CR>'] = 'local_noop',
+            ['<CR>'] = 'local_l',
             ['l'] = 'local_l',
             ['<M-l>'] = 'local_l',
             ['h'] = 'explorer_close',
