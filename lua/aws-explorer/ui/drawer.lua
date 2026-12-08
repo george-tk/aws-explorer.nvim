@@ -1746,6 +1746,7 @@ function M.help_lines()
     table.insert(lines, ' z / Z                  Cycle panel width / Toggle preview height (45% / 78%)')
   end
   vim.list_extend(lines, {
+    ' <C-x>                  Multi-select item (S3 batch u/d/D/m/c)',
     ' / / i                  Fuzzy search loaded tree',
     ' r / R                  Refresh current node / Refresh all',
     ' P / G / W / L          Profiles / Region / Whoami / SSO Login',
@@ -2168,6 +2169,7 @@ function M.open(service_id)
         keys = {
           ['/'] = 'aws_search',
           ['i'] = 'aws_search',
+          ['<C-x>'] = 'select_and_next',
           ['<CR>'] = 'aws_cr',
           ['o'] = 'aws_toggle',
           ['l'] = 'aws_toggle',
@@ -2229,6 +2231,48 @@ function M.pick_s3_destination(opts)
   refresh_picker_view(main_picker, opts.focus_id)
 end
 
+--- Return all `<C-x>`-selected real tree nodes, or `{ fallback_node }` if nothing is marked.
+---@param picker? table
+---@param fallback_node? table
+---@return table[]
+function M.selected_nodes(picker, fallback_node)
+  local p = picker or main_picker
+  local out, seen = {}, {}
+  if picker_alive(p) and p.selected then
+    local ok, sel = pcall(p.selected, p)
+    if ok and type(sel) == 'table' then
+      for _, it in ipairs(sel) do
+        local n = it and it.node
+        if
+          n
+          and n.id
+          and not seen[n.id]
+          and n.kind ~= 'loading'
+          and n.kind ~= 'error'
+          and n.kind ~= 'empty'
+          and n.kind ~= 'load_more'
+        then
+          seen[n.id] = true
+          table.insert(out, n)
+        end
+      end
+    end
+  end
+  if #out == 0 and fallback_node then
+    table.insert(out, fallback_node)
+  end
+  return out
+end
+
+--- Clear all `<C-x>` selections in the picker.
+---@param picker? table
+function M.clear_selected(picker)
+  local p = picker or main_picker
+  if picker_alive(p) and p.list and p.list.set_selected then
+    pcall(p.list.set_selected, p.list)
+  end
+end
+
 --- Open a docked right-sidebar Snacks.picker.explorer for local Upload/Download.
 --- Rules: <CR> is disabled; l / <M-l> expands closed folders, or selects already-open
 --- folders (whole folder upload / download dir) or files.
@@ -2264,6 +2308,25 @@ function M.pick_local(opts)
   end
 
   local function expand_or_select(picker)
+    if opts.multi and picker.selected then
+      local ok_sel, sel_items = pcall(picker.selected, picker)
+      if ok_sel and type(sel_items) == 'table' and #sel_items > 0 then
+        local selections, seen = {}, {}
+        for _, sit in ipairs(sel_items) do
+          if sit and sit.file and not seen[sit.file] then
+            seen[sit.file] = true
+            local snode = Tree:node(sit.file)
+            local sis_dir = sit.dir == true or (snode and snode.dir == true)
+            table.insert(selections, { path = sit.file, is_dir = sis_dir })
+          end
+        end
+        if #selections > 0 then
+          opts.on_select(selections, M.list_win(picker), restore_main)
+          return
+        end
+      end
+    end
+
     local item = picker:current()
     if not item or not item.file then
       return
@@ -2277,10 +2340,12 @@ function M.pick_local(opts)
         Actions.update(picker, { target = item.file, refresh = true })
         return
       end
-      opts.on_select({ path = item.file, is_dir = true }, M.list_win(picker), restore_main)
+      local payload = { path = item.file, is_dir = true }
+      opts.on_select(opts.multi and { payload } or payload, M.list_win(picker), restore_main)
       return
     end
-    opts.on_select({ path = item.file, is_dir = false }, M.list_win(picker), restore_main)
+    local payload = { path = item.file, is_dir = false }
+    opts.on_select(opts.multi and { payload } or payload, M.list_win(picker), restore_main)
   end
 
   local function mkdir_here(picker)
@@ -2367,6 +2432,7 @@ function M.pick_local(opts)
           keys = {
             ['<Esc>'] = { 'local_close_search', mode = { 'i', 'n' } },
             ['<CR>'] = { 'local_noop', mode = { 'i', 'n' } },
+            ['<C-x>'] = { 'select_and_next', mode = { 'i', 'n' } },
             ['<M-j>'] = { 'list_down', mode = { 'i', 'n' } },
             ['<M-k>'] = { 'list_up', mode = { 'i', 'n' } },
             ['<M-l>'] = { 'local_l', mode = { 'i', 'n' } },
@@ -2388,6 +2454,7 @@ function M.pick_local(opts)
           keys = {
             ['/'] = 'local_search',
             ['i'] = 'local_search',
+            ['<C-x>'] = 'select_and_next',
             ['<CR>'] = 'local_noop',
             ['l'] = 'local_l',
             ['<M-l>'] = 'local_l',

@@ -171,4 +171,49 @@ T['is_previewable guards binary extensions and oversized files'] = function()
   assert(ok3 == false and r3:find('limit', 1, true) ~= nil, 'file > 128KB should be blocked')
 end
 
+T['run_batch respects concurrency and drawer.selected_nodes deduplicates selections'] = function()
+  local active, max_active = 0, 0
+  local done_ok, done_errs = nil, nil
+  s3.run_batch({ 'a', 'b', 'c', 'd', 'e' }, 2, function(item, cb)
+    active = active + 1
+    if active > max_active then
+      max_active = active
+    end
+    vim.defer_fn(function()
+      active = active - 1
+      if item == 'c' then
+        cb({ message = 'boom' })
+      else
+        cb(nil)
+      end
+    end, 10)
+  end, function(ok_cnt, errs)
+    done_ok = ok_cnt
+    done_errs = errs
+  end)
+
+  vim.wait(1000, function()
+    return done_ok ~= nil
+  end, 10)
+  assert(done_ok == 4, 'expected 4 successes, got ' .. tostring(done_ok))
+  assert(#done_errs == 1 and done_errs[1] == 'boom', 'expected 1 error')
+  assert(max_active <= 2, 'concurrency must not exceed 2, saw ' .. tostring(max_active))
+
+  local drawer = require('aws-explorer.ui.drawer')
+  local fake_picker = {
+    closed = false,
+    selected = function()
+      return {
+        { node = { id = 'n1', kind = 'object', name = 'a.txt' } },
+        { node = { id = 'n1', kind = 'object', name = 'a.txt' } },
+        { node = { id = 'n2', kind = 'loading' } },
+        { node = { id = 'n3', kind = 'object', name = 'b.txt' } },
+      }
+    end,
+  }
+  local nodes = drawer.selected_nodes(fake_picker, { id = 'fallback', kind = 'object' })
+  assert(#nodes == 2, 'expected 2 unique real nodes, got ' .. tostring(#nodes))
+  assert(nodes[1].id == 'n1' and nodes[2].id == 'n3')
+end
+
 return T

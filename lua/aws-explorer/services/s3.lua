@@ -1253,6 +1253,46 @@ function M.rename(node, drawer, picker_ref)
   })
 end
 
+--- Run async operations over `items` with bounded concurrency.
+---@param items table[]
+---@param concurrency integer
+---@param worker fun(item: any, cb: fun(err: table|nil))
+---@param on_done fun(ok_count: integer, errors: string[])
+function M.run_batch(items, concurrency, worker, on_done)
+  local total = #(items or {})
+  if total == 0 then
+    on_done(0, {})
+    return
+  end
+  local limit = math.max(1, concurrency or 4)
+  local next_idx = 1
+  local finished = 0
+  local ok_count = 0
+  local errors = {}
+
+  local function pump()
+    while next_idx <= total and (next_idx - 1 - finished) < limit do
+      local idx = next_idx
+      next_idx = next_idx + 1
+      worker(items[idx], function(err)
+        finished = finished + 1
+        if err then
+          table.insert(errors, err.message or tostring(err))
+        else
+          ok_count = ok_count + 1
+        end
+        if finished >= total then
+          on_done(ok_count, errors)
+        else
+          pump()
+        end
+      end)
+    end
+  end
+
+  pump()
+end
+
 function M.upload(node, drawer)
   if not ensure_writable() then
     return
@@ -1264,9 +1304,55 @@ function M.upload(node, drawer)
   end
 
   drawer.pick_local({
-    title = ('UP %s/%s'):format(bucket, prefix),
+    title = ('UP %s/%s (<C-x> multi)'):format(bucket, prefix),
     cwd = vim.fn.getcwd(),
-    on_select = function(sel, list_win, done)
+    multi = true,
+    on_select = function(selections, list_win, done)
+      if type(selections) ~= 'table' or #selections == 0 then
+        done()
+        return
+      end
+
+      -- Multi-file / multi-folder upload
+      if #selections > 1 then
+        local collisions = 0
+        for _, sel in ipairs(selections) do
+          local base = vim.fn.fnamemodify(sel.path:gsub('/+$', ''), ':t')
+          if sibling_exists(drawer, refresh_id, base, sel.is_dir) then
+            collisions = collisions + 1
+          end
+        end
+        local warn = collisions > 0 and (' (%d will overwrite existing!)'):format(collisions) or ''
+        local choice = vim.fn.confirm(
+          ('Upload %d items to s3://%s/%s?%s'):format(#selections, bucket, prefix, warn),
+          '&Yes\n&No',
+          2
+        )
+        done()
+        if choice ~= 1 then
+          return
+        end
+        notify(('Uploading %d items -> s3://%s/%s ...'):format(#selections, bucket, prefix))
+        M.run_batch(selections, 4, function(sel, cb)
+          local clean = sel.path:gsub('/+$', '')
+          local base = vim.fn.fnamemodify(clean, ':t')
+          local dest_key = sel.is_dir and (prefix .. base .. '/') or (prefix .. base)
+          M.ops.upload(clean, bucket, dest_key, sel.is_dir, cb)
+        end, function(ok_cnt, errs)
+          if #errs > 0 then
+            notify(('Uploaded %d/%d (%d failed: %s)'):format(ok_cnt, #selections, #errs, errs[1]), vim.log.levels.WARN)
+          else
+            notify(('Uploaded %d/%d items -> s3://%s/%s'):format(ok_cnt, #selections, bucket, prefix))
+          end
+          for _, id in ipairs(M.ancestor_node_ids(bucket, prefix .. 'x')) do
+            drawer.refresh_node_id(id)
+          end
+        end)
+        return
+      end
+
+      -- Single item: keep inline rename + live overwrite warning
+      local sel = selections[1]
       local clean = sel.path:gsub('/+$', '')
       local base = vim.fn.fnamemodify(clean, ':t')
       inline_input.open({
@@ -1303,18 +1389,64 @@ function M.upload(node, drawer)
   })
 end
 
-function M.download(node, drawer)
-  if node.kind ~= 'object' and node.kind ~= 'prefix' and node.kind ~= 'bucket' then
+function M.download(node, drawer, picker)
+  local targets = {}
+  for _, n in ipairs(drawer.selected_nodes(picker, node)) do
+    if n.kind == 'object' or n.kind == 'prefix' or n.kind == 'bucket' then
+      table.insert(targets, n)
+    end
+  end
+  if #targets == 0 then
     return
   end
+
   local start_dir = (config.get().s3.download_dir or vim.fn.getcwd()):gsub('/+$', '')
+
+  -- Multi-download: pick local directory once and download all selected items concurrently
+  if #targets > 1 then
+    drawer.pick_local({
+      title = ('DL %d items -> pick folder'):format(#targets),
+      cwd = start_dir,
+      allow_mkdir = true,
+      on_select = function(sel, _, done)
+        local dir = sel.is_dir and sel.path:gsub('/+$', '') or vim.fn.fnamemodify(sel.path, ':h')
+        local choice = vim.fn.confirm(
+          ('Download %d S3 items into %s/?'):format(#targets, dir),
+          '&Yes\n&No',
+          1
+        )
+        done()
+        if choice ~= 1 then
+          return
+        end
+        vim.fn.mkdir(dir, 'p')
+        notify(('Downloading %d items -> %s/ ...'):format(#targets, dir))
+        M.run_batch(targets, 4, function(n, cb)
+          local name = n.kind == 'bucket' and n.bucket or n.name
+          local dest = dir .. '/' .. name
+          local key_or_prefix = n.kind == 'object' and n.key or (n.kind == 'prefix' and n.prefix or '')
+          M.ops.download(n.bucket, key_or_prefix, dest, n.kind ~= 'object', cb)
+        end, function(ok_cnt, errs)
+          drawer.clear_selected(picker)
+          if #errs > 0 then
+            notify(('Downloaded %d/%d (%d failed: %s)'):format(ok_cnt, #targets, #errs, errs[1]), vim.log.levels.WARN)
+          else
+            notify(('Downloaded %d/%d items -> %s/'):format(ok_cnt, #targets, dir))
+          end
+        end)
+      end,
+    })
+    return
+  end
+
+  local single = targets[1]
   drawer.pick_local({
-    title = ('DL %s'):format(node.name),
+    title = ('DL %s'):format(single.name),
     cwd = start_dir,
     allow_mkdir = true,
     on_select = function(sel, list_win, done)
       local dir = sel.is_dir and sel.path:gsub('/+$', '') or vim.fn.fnamemodify(sel.path, ':h')
-      local default_name = node.kind == 'bucket' and node.bucket or node.name
+      local default_name = single.kind == 'bucket' and single.bucket or single.name
       inline_input.open({
         prompt = ('Save in %s/'):format(vim.fn.fnamemodify(dir, ':t')),
         default = default_name,
@@ -1333,12 +1465,12 @@ function M.download(node, drawer)
           end
           vim.fn.mkdir(dir, 'p')
           local dest = dir .. '/' .. name
-          local key_or_prefix = node.kind == 'object' and node.key
-            or (node.kind == 'prefix' and node.prefix or '')
-          local recursive = node.kind ~= 'object'
+          local key_or_prefix = single.kind == 'object' and single.key
+            or (single.kind == 'prefix' and single.prefix or '')
+          local recursive = single.kind ~= 'object'
 
-          notify(('Downloading %s -> %s ...'):format(s3_uri(node), dest))
-          M.ops.download(node.bucket, key_or_prefix, dest, recursive, function(err)
+          notify(('Downloading %s -> %s ...'):format(s3_uri(single), dest))
+          M.ops.download(single.bucket, key_or_prefix, dest, recursive, function(err)
             if err then
               notify(err.message, vim.log.levels.ERROR)
               return
@@ -1351,8 +1483,50 @@ function M.download(node, drawer)
   })
 end
 
-function M.delete(node, drawer)
+function M.delete(node, drawer, picker)
   if not ensure_writable() then
+    return
+  end
+
+  local targets = {}
+  for _, n in ipairs(drawer.selected_nodes(picker, node)) do
+    if n.kind == 'object' or n.kind == 'prefix' then
+      table.insert(targets, n)
+    end
+  end
+  if #targets > 1 then
+    local choice = vim.fn.confirm(
+      ('Delete %d selected S3 items (including any folders recursively)?'):format(#targets),
+      '&Yes\n&No',
+      2
+    )
+    if choice ~= 1 then
+      return
+    end
+    notify(('Deleting %d items...'):format(#targets))
+    local parents = {}
+    M.run_batch(targets, 4, function(n, cb)
+      if n.kind == 'prefix' then
+        local trimmed = n.prefix:gsub('/$', '')
+        local pfx = trimmed:match('^(.*/)') or ''
+        local pid = pfx ~= '' and ('s3::prefix::' .. n.bucket .. '/' .. pfx) or ('s3::bucket::' .. n.bucket)
+        parents[pid] = true
+        M.ops.delete_prefix(n.bucket, n.prefix, cb)
+      else
+        parents[parent_id_for_key(n.bucket, n.key)] = true
+        M.ops.delete_object(n.bucket, n.key, cb)
+      end
+    end, function(ok_cnt, errs)
+      drawer.clear_selected(picker)
+      if #errs > 0 then
+        notify(('Deleted %d/%d (%d failed: %s)'):format(ok_cnt, #targets, #errs, errs[1]), vim.log.levels.WARN)
+      else
+        notify(('Deleted %d/%d items'):format(ok_cnt, #targets))
+      end
+      for pid in pairs(parents) do
+        drawer.refresh_node_id(pid)
+      end
+    end)
     return
   end
 
@@ -1502,44 +1676,121 @@ local function pick_destination(action_label, node, drawer, on_select)
   })
 end
 
-function M.move(node, drawer)
+local function batch_transfer(verb, op_fn, targets, drawer, picker)
+  local first = targets[1]
+  local expand_ids = { 's3::root' }
+  vim.list_extend(expand_ids, M.ancestor_node_ids(first.bucket, first.kind == 'prefix' and first.prefix or first.key))
+  drawer.pick_s3_destination({
+    title = ('%s %d items -> pick folder'):format(verb:upper(), #targets),
+    expand_ids = expand_ids,
+    focus_id = expand_ids[#expand_ids],
+    on_create = function(target_node, picker_ref)
+      M.create(target_node, drawer, picker_ref)
+    end,
+    on_select = function(picked, _, done)
+      local dst_bucket, dst_prefix = target_location(picked)
+      done()
+      if not dst_bucket then
+        return
+      end
+      local choice = vim.fn.confirm(
+        ('%s %d items to s3://%s/%s?'):format(verb, #targets, dst_bucket, dst_prefix),
+        '&Yes\n&No',
+        1
+      )
+      if choice ~= 1 then
+        return
+      end
+      notify(('%s %d items -> s3://%s/%s ...'):format(verb, #targets, dst_bucket, dst_prefix))
+      M.run_batch(targets, 4, function(n, cb)
+        local is_pfx = n.kind == 'prefix'
+        local dst_key = is_pfx and (dst_prefix .. n.name .. '/') or (dst_prefix .. n.name)
+        local dst_uri = 's3://' .. dst_bucket .. '/' .. dst_key
+        if dst_uri == s3_uri(n) then
+          cb(nil)
+          return
+        end
+        op_fn(s3_uri(n), dst_uri, is_pfx, cb)
+      end, function(ok_cnt, errs)
+        drawer.clear_selected(picker)
+        if #errs > 0 then
+          notify(('%s %d/%d (%d failed: %s)'):format(verb, ok_cnt, #targets, #errs, errs[1]), vim.log.levels.WARN)
+        else
+          notify(('%s %d/%d items -> s3://%s/%s'):format(verb, ok_cnt, #targets, dst_bucket, dst_prefix))
+        end
+        for _, n in ipairs(targets) do
+          refresh_ancestors(drawer, n.bucket, n.kind == 'prefix' and n.prefix or n.key)
+        end
+        refresh_ancestors(drawer, dst_bucket, dst_prefix .. 'x')
+      end)
+    end,
+  })
+end
+
+function M.move(node, drawer, picker)
   if not ensure_writable() then
     return
   end
-  if node.kind ~= 'object' and node.kind ~= 'prefix' then
+  local targets = {}
+  for _, n in ipairs(drawer.selected_nodes(picker, node)) do
+    if n.kind == 'object' or n.kind == 'prefix' then
+      table.insert(targets, n)
+    end
+  end
+  if #targets == 0 then
+    return
+  end
+  if #targets > 1 then
+    batch_transfer('Move', M.ops.move, targets, drawer, picker)
     return
   end
 
-  local is_prefix = node.kind == 'prefix'
-  pick_destination('Move', node, drawer, function(dst_bucket, dst_key, dst_uri)
-    if dst_uri == s3_uri(node) then
+  local single = targets[1]
+  local is_prefix = single.kind == 'prefix'
+  pick_destination('Move', single, drawer, function(dst_bucket, dst_key, dst_uri)
+    if dst_uri == s3_uri(single) then
       return
     end
-    M.ops.move(s3_uri(node), dst_uri, is_prefix, function(err)
+    M.ops.move(s3_uri(single), dst_uri, is_prefix, function(err)
       if err then
         notify(err.message, vim.log.levels.ERROR)
         return
       end
       notify(('Moved -> %s'):format(dst_uri))
-      refresh_ancestors(drawer, node.bucket, is_prefix and node.prefix or node.key)
+      refresh_ancestors(drawer, single.bucket, is_prefix and single.prefix or single.key)
       refresh_ancestors(drawer, dst_bucket, dst_key)
     end)
   end)
 end
 
-function M.copy(node, drawer)
+function M.copy(node, drawer, picker)
   if not ensure_writable() then
     return
   end
-  if node.kind ~= 'object' then
+  local targets = {}
+  for _, n in ipairs(drawer.selected_nodes(picker, node)) do
+    if n.kind == 'object' or n.kind == 'prefix' then
+      table.insert(targets, n)
+    end
+  end
+  if #targets == 0 then
+    return
+  end
+  if #targets > 1 then
+    batch_transfer('Copy', M.ops.copy, targets, drawer, picker)
     return
   end
 
-  pick_destination('Copy', node, drawer, function(dst_bucket, dst_key, dst_uri)
-    if dst_uri == s3_uri(node) then
+  local single = targets[1]
+  if single.kind ~= 'object' then
+    return
+  end
+
+  pick_destination('Copy', single, drawer, function(dst_bucket, dst_key, dst_uri)
+    if dst_uri == s3_uri(single) then
       return
     end
-    M.ops.copy(s3_uri(node), dst_uri, false, function(err)
+    M.ops.copy(s3_uri(single), dst_uri, false, function(err)
       if err then
         notify(err.message, vim.log.levels.ERROR)
         return
