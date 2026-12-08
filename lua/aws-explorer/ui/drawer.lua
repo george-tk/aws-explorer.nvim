@@ -89,13 +89,15 @@ local function require_snacks()
   return Snacks
 end
 
+local target_panel_width
+
 local function sidebar_layout()
   local drawer_cfg = config.get().ui.drawer or {}
   return {
     hidden = { 'input', 'preview' },
     layout = {
       backdrop = false,
-      width = drawer_cfg.width or 38,
+      width = target_panel_width(),
       min_width = 28,
       height = 0,
       position = drawer_cfg.position == 'left' and 'left' or 'right',
@@ -137,12 +139,9 @@ local function get_sort_state(svc)
   return sort_states[svc.id]
 end
 
-local function target_panel_width()
+target_panel_width = function()
   local drawer_cfg = config.get().ui.drawer or {}
   local narrow = drawer_cfg.width or 38
-  if profile_mode or not active_service then
-    return narrow
-  end
   if zoom_mode == 'narrow' then
     return narrow
   end
@@ -150,12 +149,9 @@ local function target_panel_width()
   if zoom_mode == 'full' then
     return math.max(narrow, math.min(cols - 12, math.floor(cols * 0.84)))
   end
-  if zoom_mode == 'wide' or active_columns_service() then
-    local ww = drawer_cfg.wide_width or 0.72
-    local computed = ww < 1 and math.floor(cols * ww) or ww
-    return math.max(math.min(88, cols - 16), math.min(cols - 12, computed))
-  end
-  return narrow
+  local ww = drawer_cfg.wide_width or 0.55
+  local computed = ww < 1 and math.floor(cols * ww) or ww
+  return math.max(math.min(84, cols - 16), math.min(cols - 12, computed))
 end
 
 M.target_width = target_panel_width
@@ -1026,15 +1022,23 @@ function M.build_items()
   end
 
   if not active_service then
+    local SERVICE_DESCS = {
+      s3 = 'Buckets, objects, live edit & batch transfers',
+      sqs = 'Queues, messages, history, templates & DLQ',
+      secretsmanager = 'Hierarchical secrets, masked reveal & versions',
+      ec2 = 'Instances, live Braille metrics & SSM shells',
+      cloudwatch = 'Structured log tables, live tail & alarms',
+    }
     for _, svc in ipairs(services.all()) do
       local root = svc.root_node()
+      local desc = SERVICE_DESCS[svc.id] or root.meta or icons.glyphs.collapsed
       local entry = vim.tbl_extend('force', {}, root, {
         kind = 'service_entry',
         expandable = false,
-        meta = root.meta or icons.glyphs.collapsed,
+        meta = desc,
       })
       table.insert(items, {
-        text = (svc.name or svc.id) .. ' ' .. (svc.id or ''),
+        text = (svc.name or svc.id) .. ' ' .. (svc.id or '') .. ' ' .. desc,
         node = entry,
         depth = 0,
         parent_id = nil,

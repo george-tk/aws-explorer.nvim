@@ -219,6 +219,7 @@ function M.build_items()
               email = acct.emailAddress,
               portal_label = display,
               session = sess,
+              meta = acct.accountId or '',
               icon = '󰌾',
               icon_hl = 'AwsExplorerFolder',
               hl = 'AwsExplorerFolder',

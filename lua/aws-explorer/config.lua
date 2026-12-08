@@ -40,7 +40,7 @@ M.defaults = {
     drawer = {
       position = 'right',
       width = 38,
-      wide_width = 0.72,
+      wide_width = 0.55,
     },
   },
   s3 = {
