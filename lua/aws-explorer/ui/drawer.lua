@@ -645,8 +645,16 @@ sync_preview_nav = function(picker)
         vim.api.nvim_set_current_win(lw.win)
       end
     end
+    local function return_to_list()
+      local lw = p.list and p.list.win
+      if lw and type(lw.win) == 'number' and vim.api.nvim_win_is_valid(lw.win) then
+        vim.api.nvim_set_current_win(lw.win)
+      end
+    end
     vim.keymap.set('n', 'p', hide_preview, { buffer = pbuf, silent = true, nowait = true, desc = 'Hide Preview' })
-    vim.keymap.set('n', 'q', hide_preview, { buffer = pbuf, silent = true, nowait = true, desc = 'Hide Preview' })
+    vim.keymap.set('n', 'q', return_to_list, { buffer = pbuf, silent = true, nowait = true, desc = 'Return to Explorer List' })
+    vim.keymap.set('n', 'h', return_to_list, { buffer = pbuf, silent = true, nowait = true, desc = 'Return to Explorer List' })
+    vim.keymap.set('n', '<M-h>', return_to_list, { buffer = pbuf, silent = true, nowait = true, desc = 'Return to Explorer List' })
     vim.keymap.set('n', 'Z', function()
       toggle_preview_height(p)
     end, { buffer = pbuf, silent = true, nowait = true, desc = 'Toggle Preview Height (45% / 78%)' })
@@ -1441,17 +1449,6 @@ local function sync_mode_keymaps(picker)
           end
         end)
       end)
-      bind('z', 'Toggle panel width (wide / full / narrow)', function()
-        if zoom_mode == nil or zoom_mode == 'wide' then
-          zoom_mode = 'full'
-        elseif zoom_mode == 'full' then
-          zoom_mode = 'narrow'
-        else
-          zoom_mode = 'wide'
-        end
-        apply_picker_chrome(p)
-        refresh_picker_view(p)
-      end)
     end
   end
 end
@@ -1471,6 +1468,7 @@ function M.enter_service(service_id, picker)
   pick_session = nil
   search_mode = false
   search_index = nil
+  preview_pref = nil
   local root = svc.root_node()
   expanded[root.id] = true
   if picker_alive(p) then
@@ -2001,6 +1999,7 @@ function M.open(service_id)
         main_picker = nil
         pick_session = nil
         profile_mode = false
+        preview_pref = nil
         bound_mode_keys = {}
       end
       if active_picker == picker then
@@ -2063,6 +2062,17 @@ function M.open(service_id)
         M.actions.palette(picker)
       end,
       aws_collapse = collapse_or_parent,
+      aws_cycle_zoom = function(picker)
+        if zoom_mode == nil or zoom_mode == 'wide' then
+          zoom_mode = 'full'
+        elseif zoom_mode == 'full' then
+          zoom_mode = 'narrow'
+        else
+          zoom_mode = 'wide'
+        end
+        apply_picker_chrome(picker)
+        refresh_picker_view(picker)
+      end,
       aws_toggle_preview_height = function(picker)
         toggle_preview_height(picker)
       end,
@@ -2181,6 +2191,7 @@ function M.open(service_id)
           ['<M-k>'] = 'list_up',
           ['x'] = 'aws_palette',
           ['p'] = 'aws_toggle_preview',
+          ['z'] = 'aws_cycle_zoom',
           ['Z'] = 'aws_toggle_preview_height',
           ['<C-d>'] = 'preview_scroll_down',
           ['<C-u>'] = 'preview_scroll_up',

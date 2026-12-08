@@ -29,6 +29,14 @@ T['queue_name_from_url and format_queue_meta parse standard, fifo, and DLQ'] = f
   })
   eq(arn, 'arn:aws:sqs:eu-west-2:123:orders-dlq')
   eq(name, 'orders-dlq')
+
+  local deduped = sqs.dedupe_messages({
+    { MessageId = 'm-1', ReceiptHandle = 'rh-1', Body = '{}' },
+    { MessageId = 'm-1', ReceiptHandle = 'rh-2', Body = '{}' },
+    { MessageId = 'm-2', ReceiptHandle = 'rh-3', Body = '{}' },
+  })
+  eq(#deduped, 2, 'dedupe_messages must collapse duplicate MessageIds')
+  eq(deduped[1].ReceiptHandle, 'rh-2', 'dedupe_messages should keep latest ReceiptHandle')
 end
 
 T['parse_send_payload encodes nested JSON body and enforces FIFO group id'] = function()

@@ -88,10 +88,11 @@ function M.open(opts)
 
   vim.keymap.set('n', 'q', function()
     if vim.bo[buf].modified then
-      vim.notify('Buffer has unsaved changes. :w to submit or :bd! to discard.', vim.log.levels.WARN, {
-        title = opts.title or 'AWS Explorer',
-      })
-      return
+      local choice = vim.fn.confirm('Discard unsaved changes and close?', '&Yes\n&No', 2)
+      if choice ~= 1 then
+        return
+      end
+      vim.bo[buf].modified = false
     end
     if vim.api.nvim_win_is_valid(win) and #vim.api.nvim_tabpage_list_wins(0) > 1 then
       vim.api.nvim_win_close(win, true)

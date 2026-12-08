@@ -758,16 +758,40 @@ function M.ops.list_tags(queue_url, cb)
   cli.run({ 'sqs', 'list-queue-tags', '--queue-url', queue_url }, cb)
 end
 
+--- Deduplicate SQS messages by MessageId (defense against duplicate returns in a single poll).
+---@param messages table[]
+---@return table[]
+function M.dedupe_messages(messages)
+  local out, by_id = {}, {}
+  for _, msg in ipairs(messages or {}) do
+    local mid = msg and msg.MessageId
+    if mid and mid ~= '' then
+      local existing_idx = by_id[mid]
+      if existing_idx then
+        -- Keep latest receipt handle / receive count
+        out[existing_idx] = msg
+      else
+        table.insert(out, msg)
+        by_id[mid] = #out
+      end
+    else
+      table.insert(out, msg)
+    end
+  end
+  return out
+end
+
 function M.ops.receive_messages(queue_url, opts, cb)
   opts = opts or {}
   local sqs_cfg = config.get().sqs or {}
+  local vis = opts.visibility_timeout ~= nil and opts.visibility_timeout or 1
   local args = {
     'sqs',
     'receive-message',
     '--queue-url',
     queue_url,
     '--visibility-timeout',
-    tostring(opts.visibility_timeout or 0),
+    tostring(vis),
     '--max-number-of-messages',
     tostring(opts.max_messages or sqs_cfg.max_messages or 10),
     '--wait-time-seconds',
@@ -888,13 +912,14 @@ function M.fetch_children(node, cb)
   if node.kind == 'queue_messages' and node.queue_node then
     local qnode = node.queue_node
     notify(('Polling %s... (note: increments ApproximateReceiveCount)'):format(qnode.name))
-    M.ops.receive_messages(qnode.queue_url, { visibility_timeout = 0 }, function(err, data)
+    -- Use 1s visibility timeout so real AWS SQS does not return the same message multiple times in one batch
+    M.ops.receive_messages(qnode.queue_url, { visibility_timeout = 1 }, function(err, data)
       if err then
         cb(err)
         return
       end
       local out = {}
-      for i, msg in ipairs((data and data.Messages) or {}) do
+      for i, msg in ipairs(M.dedupe_messages((data and data.Messages) or {})) do
         table.insert(out, make_message_node(qnode, msg, i))
       end
       cb(nil, out)
