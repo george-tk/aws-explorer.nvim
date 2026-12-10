@@ -31,10 +31,10 @@ end
 
 T['card.highlight_spans highlights keys, status badges, section headers, and keybind chips'] = function()
   local spans = card.highlight_spans({
-    'State:         ● running',
-    'Alarm:         ● ALARM',
-    'Tags:',
-    'Keys: [l/M] Live Metrics  [s] SSM Shell',
+    ' State:         ● running',
+    ' Alarm:         ● ALARM',
+    ' Tags:',
+    ' Keys: [l/M] Live Metrics  [s] SSM Shell',
   })
   local hls = {}
   for _, sp in ipairs(spans) do
@@ -45,6 +45,46 @@ T['card.highlight_spans highlights keys, status badges, section headers, and key
   assert(hls.AwsCardErr, 'expected AwsCardErr for ● ALARM')
   assert(hls.AwsCardSection, 'expected AwsCardSection for Tags:')
   assert(hls.AwsCardChip, 'expected AwsCardChip for [l/M]')
+end
+
+T['drawer.summarize_service_nodes formats live counts and alert badges'] = function()
+  local s3_txt = drawer.summarize_service_nodes('s3', { { kind = 'bucket' }, { kind = 'bucket' } })
+  eq(s3_txt, '2 buckets')
+
+  local sqs_txt, sqs_hl = drawer.summarize_service_nodes('sqs', {
+    { kind = 'queue', meta = '5 DLQ:3', attrs = { ApproximateNumberOfMessages = '5' } },
+    { kind = 'queue', meta = '0', attrs = { ApproximateNumberOfMessages = '0' } },
+  })
+  eq(sqs_txt, '2 queues · 3 DLQ ⚠')
+  eq(sqs_hl, 'DiagnosticWarn')
+
+  local sm_txt = drawer.summarize_service_nodes('secretsmanager', {
+    { kind = 'secret' },
+    { kind = 'secret_folder', children = { { kind = 'secret' }, { kind = 'secret' } } },
+  })
+  eq(sm_txt, '3 secrets')
+
+  local ec2_txt, ec2_hl = drawer.summarize_service_nodes('ec2', {
+    { kind = 'instance', state_name = 'running' },
+    { kind = 'instance', state_name = 'stopped' },
+  })
+  eq(ec2_txt, '1 running · 1 stopped')
+  eq(ec2_hl, 'DiagnosticOk')
+
+  local cw_txt, cw_hl = drawer.summarize_service_nodes('cloudwatch', {
+    { kind = 'log_group' },
+    { kind = 'alarms_folder', alarm_count = 2 },
+  })
+  eq(cw_txt, '1 log group · 2 ALARM ●')
+  eq(cw_hl, 'DiagnosticError')
+
+  local ec2_cols = drawer.service_home_columns('ec2', {
+    { kind = 'instance', name = 'web-prod-01', instance_type = 't3.medium', state_name = 'running' },
+    { kind = 'instance', name = 'worker-01', instance_type = 'c6i.large', state_name = 'stopped' },
+  })
+  eq(ec2_cols.resources, '2 instances')
+  eq(ec2_cols.status, '● 1 run · 1 stop')
+  assert(ec2_cols.highlights:find('web-prod-01', 1, true) ~= nil)
 end
 
 T['metrics gauge_bar and Braille threshold line render cleanly'] = function()

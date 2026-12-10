@@ -10,6 +10,7 @@ local sso = require('aws-explorer.sso')
 local aws_config = require('aws-explorer.aws_config')
 local services = require('aws-explorer.services')
 local table_picker = require('aws-explorer.ui.table_picker')
+local card = require('aws-explorer.ui.card')
 
 local M = {}
 
@@ -45,7 +46,9 @@ local search_truncated = false
 local search_loading = false
 local search_mode = false
 local search_has_query = false
+local home_warmed_key = nil
 local refresh_picker_view
+local pad_display
 
 local function setup_highlights()
   local defs = {
@@ -218,6 +221,20 @@ function M.env_badge_hl(ctx)
   return 'AwsExplorerWinbar', nil
 end
 
+local HOME_COLUMNS = {
+  { id = 'name', label = 'Service' },
+  { id = 'home_resources', label = 'Resources', width = 14, hl = 'AwsExplorerMeta' },
+  {
+    id = 'home_status',
+    label = 'Status',
+    width = 18,
+    format = function(node)
+      return node.home_status or '—', node.home_status_hl or 'AwsExplorerMeta'
+    end,
+  },
+  { id = 'home_highlights', label = 'Highlights', width = 26, hl = 'Comment' },
+}
+
 local function build_winbar(override_title, picker)
   local cur_w = current_panel_width(picker)
   local tgt_w = target_panel_width()
@@ -272,6 +289,25 @@ local function build_winbar(override_title, picker)
       badge
     )
     local hdr = table_picker.format_header(hdr_cols, widths, ss)
+    if env_hl ~= 'AwsExplorerWinbar' then
+      return hdr:gsub('%%#AwsExplorerWinbar#', '%%#' .. env_hl .. '#', 1)
+    end
+    return hdr
+  end
+  if not active_service and not profile_mode and width >= 64 then
+    local widths = table_picker.compute_widths(HOME_COLUMNS, width - 2)
+    local hdr_cols = vim.deepcopy(HOME_COLUMNS)
+    local raw_name = ctx.display_name or ctx.profile or 'default'
+    local region = ctx.region or 'unset'
+    local badge = ''
+    if ctx.endpoint_url and ctx.endpoint_url ~= '' then
+      badge = ' ' .. icons.glyphs.local_badge
+    elseif ctx.read_only then
+      badge = ' 󰌾'
+    end
+    local env_hl = M.env_badge_hl(ctx)
+    hdr_cols[1].label = ('%s %s (%s%s)'):format(icons.glyphs.aws, raw_name, region, badge)
+    local hdr = table_picker.format_header(hdr_cols, widths, nil)
     if env_hl ~= 'AwsExplorerWinbar' then
       return hdr:gsub('%%#AwsExplorerWinbar#', '%%#' .. env_hl .. '#', 1)
     end
@@ -490,7 +526,11 @@ local function style_preview_win(picker)
   vim.wo[pw.win].number = false
   vim.wo[pw.win].relativenumber = false
   vim.wo[pw.win].signcolumn = 'no'
-  vim.wo[pw.win].cursorline = true
+  vim.wo[pw.win].foldcolumn = '0'
+  vim.wo[pw.win].statuscolumn = ''
+  vim.wo[pw.win].list = false
+  vim.wo[pw.win].cursorline = false
+  vim.wo[pw.win].scrolloff = 2
 end
 
 local sync_preview_nav
@@ -667,10 +707,14 @@ local function sync_preview_visibility(picker)
   if not (picker_alive(p) and p.layout) then
     return
   end
+  local is_home = (not profile_mode) and (not active_service)
   local svc = (not profile_mode and active_service) and services.get(active_service) or nil
-  local want = svc ~= nil
-    and svc.preview_in_pane ~= nil
-    and (preview_pref == true or (preview_pref == nil and svc.default_preview == true))
+  local want = (is_home and preview_pref ~= false)
+    or (
+      svc ~= nil
+      and svc.preview_in_pane ~= nil
+      and (preview_pref == true or (preview_pref == nil and svc.default_preview == true))
+    )
   local is_hidden = p.layout:is_hidden('preview')
   if want and is_hidden then
     apply_panel_width(p)
@@ -835,6 +879,7 @@ function M.clear_all_cache()
   search_loading = false
   search_mode = false
   search_has_query = false
+  home_warmed_key = nil
 end
 
 refresh_picker_view = function(picker, focus_node_id)
@@ -938,6 +983,679 @@ function M.refresh_node_id(node_id)
   end
 end
 
+local RECENT_KINDS = {
+  bucket = true,
+  object = true,
+  queue = true,
+  secret = true,
+  instance = true,
+  log_group = true,
+  alarm = true,
+}
+
+local function recent_file()
+  return vim.fn.stdpath('state') .. '/aws-explorer-recent.json'
+end
+
+local function recent_scope_key(ctx)
+  ctx = ctx or state.context()
+  return tostring(ctx.target_key or ctx.profile or 'default') .. '::' .. tostring(ctx.region or 'unset')
+end
+
+local function load_recent_store()
+  if config.get().persist_state == false then
+    return {}
+  end
+  local path = recent_file()
+  if vim.fn.filereadable(path) ~= 1 then
+    return {}
+  end
+  local ok_r, lines = pcall(vim.fn.readfile, path)
+  if not ok_r or not lines or #lines == 0 then
+    return {}
+  end
+  local ok_j, data = pcall(vim.json.decode, table.concat(lines, '\n'))
+  return (ok_j and type(data) == 'table') and data or {}
+end
+
+local function load_recent(ctx)
+  local store = load_recent_store()
+  local list = store[recent_scope_key(ctx)]
+  return type(list) == 'table' and list or {}
+end
+
+local function record_recent(node)
+  if config.get().persist_state == false then
+    return
+  end
+  if not (node and node.service and node.id and RECENT_KINDS[node.kind]) then
+    return
+  end
+  local scope = recent_scope_key(state.context())
+  local store = load_recent_store()
+  local prev = type(store[scope]) == 'table' and store[scope] or {}
+  local next_list = {
+    {
+      service = node.service,
+      target_id = node.id,
+      kind = node.kind,
+      label = node.label or node.name or node.id,
+      icon = node.icon or '',
+      icon_hl = node.icon_hl or 'AwsExplorerFile',
+    },
+  }
+  for _, entry in ipairs(prev) do
+    if #next_list >= 3 then
+      break
+    end
+    if entry.target_id ~= node.id or entry.service ~= node.service then
+      table.insert(next_list, entry)
+    end
+  end
+  store[scope] = next_list
+  local path = recent_file()
+  pcall(vim.fn.mkdir, vim.fn.fnamemodify(path, ':h'), 'p')
+  local ok_e, encoded = pcall(vim.json.encode, store)
+  if ok_e then
+    pcall(vim.fn.writefile, { encoded }, path)
+  end
+end
+
+local function count_secrets_tree(nodes)
+  local n = 0
+  for _, node in ipairs(nodes or {}) do
+    if node.kind == 'secret' then
+      n = n + 1
+    elseif node.kind == 'secret_folder' and type(node.children) == 'table' then
+      n = n + count_secrets_tree(node.children)
+    end
+  end
+  return n
+end
+
+---@param svc_id string
+---@param nodes table[]|nil
+---@return string text
+---@return string hl
+function M.summarize_service_nodes(svc_id, nodes)
+  if type(nodes) ~= 'table' then
+    return icons.glyphs.collapsed, 'AwsExplorerMeta'
+  end
+  if svc_id == 's3' then
+    local n = 0
+    for _, node in ipairs(nodes) do
+      if node.kind == 'bucket' then
+        n = n + 1
+      end
+    end
+    return ('%d %s'):format(n, n == 1 and 'bucket' or 'buckets'), 'AwsExplorerMeta'
+  elseif svc_id == 'sqs' then
+    local queues, dlq_msgs, total_msgs = 0, 0, 0
+    for _, node in ipairs(nodes) do
+      if node.kind == 'queue' then
+        queues = queues + 1
+        local dlq = tonumber(node.dlq_count) or 0
+        if dlq == 0 and type(node.meta) == 'string' then
+          dlq = tonumber(node.meta:match('DLQ:(%d+)')) or 0
+        end
+        dlq_msgs = dlq_msgs + dlq
+        total_msgs = total_msgs + (tonumber(node.attrs and node.attrs.ApproximateNumberOfMessages) or 0)
+      end
+    end
+    local qlabel = ('%d %s'):format(queues, queues == 1 and 'queue' or 'queues')
+    if dlq_msgs > 0 then
+      return ('%s · %d DLQ ⚠'):format(qlabel, dlq_msgs), 'DiagnosticWarn'
+    elseif total_msgs > 0 then
+      return ('%s · %d msgs'):format(qlabel, total_msgs), 'AwsExplorerMeta'
+    end
+    return qlabel, 'AwsExplorerMeta'
+  elseif svc_id == 'secretsmanager' then
+    local n = count_secrets_tree(nodes)
+    return ('%d %s'):format(n, n == 1 and 'secret' or 'secrets'), 'AwsExplorerMeta'
+  elseif svc_id == 'ec2' then
+    local running, stopped, total = 0, 0, 0
+    for _, node in ipairs(nodes) do
+      if node.kind == 'instance' then
+        total = total + 1
+        local st = tostring(node.state_name or ''):lower()
+        if st == 'running' then
+          running = running + 1
+        elseif st == 'stopped' then
+          stopped = stopped + 1
+        end
+      end
+    end
+    if total == 0 then
+      return '0 instances', 'AwsExplorerMeta'
+    end
+    if running > 0 and stopped > 0 then
+      return ('%d running · %d stopped'):format(running, stopped), 'DiagnosticOk'
+    elseif running > 0 then
+      return ('%d running'):format(running), 'DiagnosticOk'
+    elseif stopped > 0 then
+      return ('%d stopped'):format(stopped), 'Comment'
+    end
+    return ('%d %s'):format(total, total == 1 and 'instance' or 'instances'), 'AwsExplorerMeta'
+  elseif svc_id == 'cloudwatch' then
+    local groups, firing = 0, 0
+    for _, node in ipairs(nodes) do
+      if node.kind == 'log_group' then
+        groups = groups + 1
+      elseif node.kind == 'alarms_folder' and type(node.alarm_count) == 'number' then
+        firing = firing + node.alarm_count
+      end
+    end
+    local alarms_cached = cache['cw::alarms']
+    if firing == 0 and type(alarms_cached) == 'table' then
+      for _, a in ipairs(alarms_cached) do
+        if a.kind == 'alarm' and tostring(a.state_value or ''):upper() == 'ALARM' then
+          firing = firing + 1
+        end
+      end
+    end
+    local glabel = ('%d %s'):format(groups, groups == 1 and 'log group' or 'log groups')
+    if firing > 0 then
+      return ('%s · %d ALARM ●'):format(glabel, firing), 'DiagnosticError'
+    end
+    return glabel, 'AwsExplorerMeta'
+  end
+  return tostring(#nodes), 'AwsExplorerMeta'
+end
+
+---@param svc_id string
+---@param nodes table[]|nil
+---@return { resources: string, status: string, status_hl: string, highlights: string }
+function M.service_home_columns(svc_id, nodes)
+  if type(nodes) ~= 'table' then
+    return { resources = '—', status = '—', status_hl = 'AwsExplorerMeta', highlights = '' }
+  end
+  local function join_top(list, max_n)
+    local out = {}
+    for i = 1, math.min(#list, max_n or 2) do
+      table.insert(out, list[i])
+    end
+    local s = table.concat(out, ', ')
+    return #list > (max_n or 2) and (s .. '…') or s
+  end
+
+  if svc_id == 's3' then
+    local names = {}
+    for _, n in ipairs(nodes) do
+      if n.kind == 'bucket' then
+        table.insert(names, n.name or n.label or '')
+      end
+    end
+    return {
+      resources = ('%d %s'):format(#names, #names == 1 and 'bucket' or 'buckets'),
+      status = '—',
+      status_hl = 'Comment',
+      highlights = join_top(names, 2),
+    }
+  elseif svc_id == 'sqs' then
+    local queues, dlq_msgs, vis_msgs, notable = 0, 0, 0, {}
+    for _, n in ipairs(nodes) do
+      if n.kind == 'queue' then
+        queues = queues + 1
+        local dlq = tonumber(n.dlq_count) or (type(n.meta) == 'string' and tonumber(n.meta:match('DLQ:(%d+)')) or 0) or 0
+        local vis = tonumber(n.attrs and n.attrs.ApproximateNumberOfMessages) or 0
+        dlq_msgs = dlq_msgs + dlq
+        vis_msgs = vis_msgs + vis
+        if dlq > 0 or vis > 0 then
+          table.insert(notable, n.name or n.label or '')
+        end
+      end
+    end
+    if #notable == 0 then
+      for _, n in ipairs(nodes) do
+        if n.kind == 'queue' then
+          table.insert(notable, n.name or n.label or '')
+        end
+      end
+    end
+    local status, hl = 'idle', 'Comment'
+    if dlq_msgs > 0 then
+      status = ('%d DLQ ⚠ · %d msgs'):format(dlq_msgs, vis_msgs)
+      hl = 'DiagnosticWarn'
+    elseif vis_msgs > 0 then
+      status = ('%d msgs'):format(vis_msgs)
+      hl = 'AwsExplorerMeta'
+    end
+    return {
+      resources = ('%d %s'):format(queues, queues == 1 and 'queue' or 'queues'),
+      status = status,
+      status_hl = hl,
+      highlights = join_top(notable, 2),
+    }
+  elseif svc_id == 'secretsmanager' then
+    local total = count_secrets_tree(nodes)
+    local folders, deleted, top = 0, 0, {}
+    for _, n in ipairs(nodes) do
+      if n.kind == 'secret_folder' then
+        folders = folders + 1
+        table.insert(top, n.label or n.name or '')
+      elseif n.kind == 'secret' then
+        if n.deleted_date then
+          deleted = deleted + 1
+        end
+        table.insert(top, n.label or n.name or '')
+      end
+    end
+    local status, hl = folders > 0 and ('%d %s'):format(folders, folders == 1 and 'folder' or 'folders') or 'flat', 'AwsExplorerMeta'
+    if deleted > 0 then
+      status = ('%d pending del'):format(deleted)
+      hl = 'DiagnosticWarn'
+    end
+    return {
+      resources = ('%d %s'):format(total, total == 1 and 'secret' or 'secrets'),
+      status = status,
+      status_hl = hl,
+      highlights = join_top(top, 3),
+    }
+  elseif svc_id == 'ec2' then
+    local total, running, stopped, active = 0, 0, 0, {}
+    for _, n in ipairs(nodes) do
+      if n.kind == 'instance' then
+        total = total + 1
+        local st = tostring(n.state_name or ''):lower()
+        if st == 'running' then
+          running = running + 1
+          table.insert(active, (n.name or n.instance_id or '') .. (n.instance_type and (' (' .. n.instance_type .. ')') or ''))
+        elseif st == 'stopped' then
+          stopped = stopped + 1
+        end
+      end
+    end
+    local status, hl = '—', 'Comment'
+    if running > 0 and stopped > 0 then
+      status = ('● %d run · %d stop'):format(running, stopped)
+      hl = 'DiagnosticOk'
+    elseif running > 0 then
+      status = ('● %d running'):format(running)
+      hl = 'DiagnosticOk'
+    elseif stopped > 0 then
+      status = ('○ %d stopped'):format(stopped)
+      hl = 'Comment'
+    end
+    return {
+      resources = ('%d %s'):format(total, total == 1 and 'instance' or 'instances'),
+      status = status,
+      status_hl = hl,
+      highlights = join_top(active, 2),
+    }
+  elseif svc_id == 'cloudwatch' then
+    local groups, gnames = 0, {}
+    for _, n in ipairs(nodes) do
+      if n.kind == 'log_group' then
+        groups = groups + 1
+        table.insert(gnames, n.name or '')
+      end
+    end
+    local alarms = cache['cw::alarms'] or {}
+    local firing, firing_names = 0, {}
+    for _, a in ipairs(alarms) do
+      if a.kind == 'alarm' and tostring(a.state_value or ''):upper() == 'ALARM' then
+        firing = firing + 1
+        table.insert(firing_names, a.name or a.label or '')
+      end
+    end
+    local status, hl = '—', 'Comment'
+    if firing > 0 then
+      status = ('● %d ALARM'):format(firing)
+      hl = 'DiagnosticError'
+    elseif #alarms > 0 then
+      status = ('● %d OK'):format(#alarms)
+      hl = 'DiagnosticOk'
+    end
+    return {
+      resources = ('%d %s'):format(groups, groups == 1 and 'log group' or 'log groups'),
+      status = status,
+      status_hl = hl,
+      highlights = #firing_names > 0 and join_top(firing_names, 2) or join_top(gnames, 2),
+    }
+  end
+  return { resources = tostring(#nodes), status = '—', status_hl = 'AwsExplorerMeta', highlights = '' }
+end
+
+local function warm_home_counts(picker)
+  if profile_mode or active_service then
+    return
+  end
+  local scope = recent_scope_key(state.context())
+  if home_warmed_key == scope then
+    return
+  end
+  home_warmed_key = scope
+  services.load_defaults()
+  local function finish_warm(node_id, err, children)
+    loading[node_id] = nil
+    if err then
+      errors[node_id] = err.message or tostring(err)
+    else
+      cache[node_id] = children or {}
+      errors[node_id] = nil
+    end
+    if picker_alive(picker) and not active_service and not profile_mode then
+      refresh_picker_view(picker)
+      vim.schedule(function()
+        if picker_alive(picker) and not active_service and not profile_mode then
+          pcall(function()
+            picker:show_preview()
+          end)
+        end
+      end)
+    end
+  end
+  for _, svc in ipairs(services.all()) do
+    local root = svc.root_node()
+    if root and not cache[root.id] and not loading[root.id] and svc.fetch_children then
+      loading[root.id] = true
+      svc.fetch_children(root, function(err, children)
+        finish_warm(root.id, err, children)
+      end)
+    end
+    if svc.id == 'cloudwatch' and not cache['cw::alarms'] and not loading['cw::alarms'] and svc.fetch_children then
+      loading['cw::alarms'] = true
+      svc.fetch_children({ id = 'cw::alarms', service = 'cloudwatch', kind = 'alarms_folder' }, function(err, children)
+        finish_warm('cw::alarms', err, children)
+      end)
+    end
+  end
+end
+
+local function render_home_preview(node, ctx_preview)
+  local lines = {}
+  local pw = ctx_preview and ctx_preview.preview and ctx_preview.preview.win
+  local win_w = (pw and type(pw.win) == 'number' and vim.api.nvim_win_is_valid(pw.win))
+      and vim.api.nvim_win_get_width(pw.win)
+    or 72
+  local win_h = (pw and type(pw.win) == 'number' and vim.api.nvim_win_is_valid(pw.win))
+      and vim.api.nvim_win_get_height(pw.win)
+    or 14
+  local max_rows = math.max(5, win_h - 2)
+  local usable_w = math.max(40, win_w - 2)
+
+  if node and node.kind == 'recent_entry' then
+    table.insert(lines, 'Recent Resource:')
+    table.insert(lines, ('%-10s %s'):format('Service:', tostring(node.service or ''):upper()))
+    table.insert(lines, ('%-10s %s'):format('Resource:', tostring(node.label or '')))
+    card.paint(ctx_preview, 'Recent', lines)
+    return
+  end
+
+  if not (node and node.kind == 'service_entry' and node.service) then
+    table.insert(lines, 'Services:')
+    table.insert(lines, 'Select a service to preview live resources')
+    card.paint(ctx_preview, 'Services', lines)
+    return
+  end
+
+  local svc_id = node.service
+  local svc = services.get(svc_id)
+  local root = svc and svc.root_node() or nil
+  local cached = root and cache[root.id] or nil
+  local svc_name = (svc and svc.name) or svc_id
+
+  if loading[root and root.id or ''] then
+    table.insert(lines, 'Loading live resources…')
+  elseif errors[root and root.id or ''] then
+    table.insert(lines, 'Error: ' .. tostring(errors[root.id]):gsub('\n', ' '))
+  elseif not cached then
+    table.insert(lines, 'Press l / <CR> to load')
+  elseif #cached == 0 then
+    table.insert(lines, '(empty)')
+  elseif svc_id == 's3' then
+    local rows = vim.list_slice(cached, 1, #cached)
+    table.sort(rows, function(a, b)
+      return tostring(a.created or '') > tostring(b.created or '')
+    end)
+    local limit = math.min(#rows, max_rows)
+    local name_w = math.max(20, usable_w - 22)
+    table.insert(lines, pad_display('Bucket', name_w) .. '  Created')
+    for i = 1, limit do
+      local r = rows[i]
+      table.insert(lines, pad_display((r.icon or '') .. ' ' .. (r.label or r.name or ''), name_w) .. '  ' .. (r.created or '—'))
+    end
+    if #rows > limit then
+      table.insert(lines, ('… +%d more'):format(#rows - limit))
+    end
+  elseif svc_id == 'sqs' then
+    local rows = vim.list_slice(cached, 1, #cached)
+    local function q_score(q)
+      local dlq = tonumber(q.dlq_count) or (type(q.meta) == 'string' and tonumber(q.meta:match('DLQ:(%d+)')) or 0) or 0
+      local vis = tonumber(q.attrs and q.attrs.ApproximateNumberOfMessages) or 0
+      return dlq * 100000 + vis
+    end
+    table.sort(rows, function(a, b)
+      local sa, sb = q_score(a), q_score(b)
+      if sa ~= sb then
+        return sa > sb
+      end
+      return (a.name or '') < (b.name or '')
+    end)
+    local limit = math.min(#rows, max_rows)
+    local wide = usable_w >= 68
+    local name_w = math.max(18, usable_w - (wide and 38 or 20))
+    if wide then
+      table.insert(
+        lines,
+        pad_display('Queue', name_w)
+          .. '  '
+          .. pad_display('Visible', 7, 'right')
+          .. '  '
+          .. pad_display('InFlight', 8, 'right')
+          .. '  '
+          .. pad_display('DLQ', 8, 'right')
+          .. '  Type'
+      )
+    else
+      table.insert(lines, pad_display('Queue', name_w) .. '  Messages / DLQ')
+    end
+    for i = 1, limit do
+      local r = rows[i]
+      if wide then
+        local vis = tostring(tonumber(r.attrs and r.attrs.ApproximateNumberOfMessages) or 0)
+        local inf = tostring(tonumber(r.attrs and r.attrs.ApproximateNumberOfMessagesNotVisible) or 0)
+        local dlq_n = tonumber(r.dlq_count) or (type(r.meta) == 'string' and tonumber(r.meta:match('DLQ:(%d+)')) or 0) or 0
+        local dlq_s = dlq_n > 0 and ('DLQ:' .. tostring(dlq_n)) or '—'
+        local qtype = r.is_fifo and 'FIFO' or 'Std'
+        table.insert(
+          lines,
+          pad_display((r.icon or '') .. ' ' .. (r.label or r.name or ''), name_w)
+            .. '  '
+            .. pad_display(vis, 7, 'right')
+            .. '  '
+            .. pad_display(inf, 8, 'right')
+            .. '  '
+            .. pad_display(dlq_s, 8, 'right')
+            .. '  '
+            .. qtype
+        )
+      else
+        local meta = (r.meta and r.meta ~= '') and r.meta or '0'
+        table.insert(lines, pad_display((r.icon or '') .. ' ' .. (r.label or r.name or ''), name_w) .. '  ' .. meta)
+      end
+    end
+    if #rows > limit then
+      table.insert(lines, ('… +%d more'):format(#rows - limit))
+    end
+  elseif svc_id == 'secretsmanager' then
+    local rows = vim.list_slice(cached, 1, #cached)
+    table.sort(rows, function(a, b)
+      local pa = (a.deleted_date and 0) or (a.kind == 'secret_folder' and 1) or 2
+      local pb = (b.deleted_date and 0) or (b.kind == 'secret_folder' and 1) or 2
+      if pa ~= pb then
+        return pa < pb
+      end
+      return (a.label or '') < (b.label or '')
+    end)
+    local limit = math.min(#rows, max_rows)
+    local wide = usable_w >= 68
+    local name_w = math.max(18, usable_w - (wide and 46 or 18))
+    if wide then
+      table.insert(
+        lines,
+        pad_display('Folder / Secret', name_w)
+          .. '  '
+          .. pad_display('Status', 12)
+          .. '  '
+          .. pad_display('Rotation', 9)
+          .. '  Changed'
+      )
+    else
+      table.insert(lines, pad_display('Folder / Secret', name_w) .. '  Details')
+    end
+    for i = 1, limit do
+      local r = rows[i]
+      local det = r.kind == 'secret_folder'
+          and (tostring(count_secrets_tree(r.children)) .. ' secrets')
+        or (r.status or 'Active')
+      if wide then
+        table.insert(
+          lines,
+          pad_display((r.icon or '') .. ' ' .. (r.label or r.name or ''), name_w)
+            .. '  '
+            .. pad_display(det, 12)
+            .. '  '
+            .. pad_display(r.rotation or '—', 9)
+            .. '  '
+            .. (r.last_changed or '—')
+        )
+      else
+        table.insert(lines, pad_display((r.icon or '') .. ' ' .. (r.label or r.name or ''), name_w) .. '  ' .. det)
+      end
+    end
+    if #rows > limit then
+      table.insert(lines, ('… +%d more'):format(#rows - limit))
+    end
+  elseif svc_id == 'ec2' then
+    local rows = vim.list_slice(cached, 1, #cached)
+    table.sort(rows, function(a, b)
+      return tostring(a.state_rank or '') < tostring(b.state_rank or '')
+    end)
+    local limit = math.min(#rows, max_rows)
+    local wide = usable_w >= 72
+    local name_w = math.max(16, usable_w - (wide and 52 or 38))
+    if wide then
+      table.insert(
+        lines,
+        pad_display('Instance', name_w)
+          .. '  '
+          .. pad_display('State', 11)
+          .. '  '
+          .. pad_display('Type', 11)
+          .. '  '
+          .. pad_display('IP', 15)
+          .. '  AZ'
+      )
+    else
+      table.insert(
+        lines,
+        pad_display('Instance', name_w) .. '  ' .. pad_display('State', 11) .. '  ' .. pad_display('Type', 10) .. '  IP'
+      )
+    end
+    for i = 1, limit do
+      local r = rows[i]
+      if wide then
+        local az = (r.raw and r.raw.Placement and r.raw.Placement.AvailabilityZone) or r.az or '—'
+        table.insert(
+          lines,
+          pad_display(r.name or r.instance_id or '', name_w)
+            .. '  '
+            .. pad_display(r.state_label or '—', 11)
+            .. '  '
+            .. pad_display(r.instance_type or '—', 11)
+            .. '  '
+            .. pad_display(r.ip or '—', 15)
+            .. '  '
+            .. az
+        )
+      else
+        table.insert(
+          lines,
+          pad_display(r.name or r.instance_id or '', name_w)
+            .. '  '
+            .. pad_display(r.state_label or '—', 11)
+            .. '  '
+            .. pad_display(r.instance_type or '—', 10)
+            .. '  '
+            .. (r.ip or '—')
+        )
+      end
+    end
+    if #rows > limit then
+      table.insert(lines, ('… +%d more'):format(#rows - limit))
+    end
+  elseif svc_id == 'cloudwatch' then
+    local alarms = cache['cw::alarms'] or {}
+    local alarm_cap = math.min(#alarms, math.max(2, math.floor(max_rows / 3)))
+    local used_rows = 0
+    if alarm_cap > 0 then
+      table.insert(lines, 'Alarms:')
+      used_rows = used_rows + 1
+      local aname_w = math.max(18, math.min(usable_w - 30, 32))
+      for i = 1, alarm_cap do
+        local a = alarms[i]
+        table.insert(
+          lines,
+          pad_display(a.state_label or '—', 10)
+            .. '  '
+            .. pad_display(a.name or a.label or '', aname_w)
+            .. '  '
+            .. (a.metric_name or '')
+        )
+        used_rows = used_rows + 1
+      end
+      table.insert(lines, '')
+      used_rows = used_rows + 1
+    end
+    local groups = {}
+    for _, item in ipairs(cached) do
+      if item.kind == 'log_group' then
+        table.insert(groups, item)
+      end
+    end
+    table.sort(groups, function(a, b)
+      if (a.stored_bytes or 0) ~= (b.stored_bytes or 0) then
+        return (a.stored_bytes or 0) > (b.stored_bytes or 0)
+      end
+      return (a.name or '') < (b.name or '')
+    end)
+    table.insert(lines, 'Log Groups:')
+    local lg_limit = math.min(#groups, math.max(3, max_rows - used_rows - 1))
+    local wide = usable_w >= 72
+    local name_w = math.max(20, usable_w - (wide and 42 or 22))
+    for i = 1, lg_limit do
+      local g = groups[i]
+      if wide then
+        table.insert(
+          lines,
+          pad_display((g.icon or '') .. ' ' .. (g.name or ''), name_w)
+            .. '  '
+            .. pad_display(g.stored_label or '0 B', 9, 'right')
+            .. '  '
+            .. pad_display(g.retention_label or 'Never', 7, 'right')
+            .. '  '
+            .. (g.created or '—')
+        )
+      else
+        table.insert(
+          lines,
+          pad_display((g.icon or '') .. ' ' .. (g.name or ''), name_w)
+            .. '  '
+            .. pad_display(g.stored_label or '0 B', 9, 'right')
+            .. '  '
+            .. (g.retention_label or 'Never')
+        )
+      end
+    end
+    if #groups > lg_limit then
+      table.insert(lines, ('… +%d more'):format(#groups - lg_limit))
+    end
+  end
+
+  card.paint(ctx_preview, svc_name, lines)
+end
+
 --- Build flat Snacks.picker items representing the currently expanded AWS tree.
 ---@return table[]
 function M.build_items()
@@ -1030,27 +1748,73 @@ function M.build_items()
   end
 
   if not active_service then
-    local SERVICE_DESCS = {
-      s3 = 'Buckets, objects, live edit & batch transfers',
-      sqs = 'Queues, messages, history, templates & DLQ',
-      secretsmanager = 'Hierarchical secrets, masked reveal & versions',
-      ec2 = 'Instances, live Braille metrics & SSM shells',
-      cloudwatch = 'Structured log tables, live tail & alarms',
-    }
     for _, svc in ipairs(services.all()) do
       local root = svc.root_node()
-      local desc = SERVICE_DESCS[svc.id] or root.meta or icons.glyphs.collapsed
+      local meta, meta_hl = icons.glyphs.collapsed, 'AwsExplorerMeta'
+      local cols = { resources = '—', status = '—', status_hl = 'Comment', highlights = '' }
+      if cache[root.id] then
+        meta, meta_hl = M.summarize_service_nodes(svc.id, cache[root.id])
+        cols = M.service_home_columns(svc.id, cache[root.id])
+      elseif loading[root.id] then
+        meta, meta_hl = '…', 'AwsExplorerLoading'
+        cols = { resources = '…', status = 'loading', status_hl = 'AwsExplorerLoading', highlights = '' }
+      elseif errors[root.id] then
+        meta, meta_hl = 'err', 'AwsExplorerError'
+        cols = { resources = 'err', status = 'error', status_hl = 'AwsExplorerError', highlights = '' }
+      end
       local entry = vim.tbl_extend('force', {}, root, {
         kind = 'service_entry',
         expandable = false,
-        meta = desc,
+        meta = meta,
+        meta_hl = meta_hl,
+        home_resources = cols.resources,
+        home_status = cols.status,
+        home_status_hl = cols.status_hl,
+        home_highlights = cols.highlights,
       })
       table.insert(items, {
-        text = (svc.name or svc.id) .. ' ' .. (svc.id or '') .. ' ' .. desc,
+        text = (svc.name or svc.id) .. ' ' .. (svc.id or '') .. ' ' .. meta .. ' ' .. (cols.highlights or ''),
         node = entry,
         depth = 0,
         parent_id = nil,
       })
+    end
+
+    local recents = load_recent(state.context())
+    if #recents > 0 then
+      table.insert(items, {
+        text = 'recent',
+        node = {
+          id = 'home::recent_header',
+          kind = 'recent_header',
+          label = '── Recent ──',
+          icon = '',
+          hl = 'AwsExplorerMeta',
+          expandable = false,
+        },
+        depth = 0,
+        parent_id = nil,
+      })
+      for i, r in ipairs(recents) do
+        table.insert(items, {
+          text = 'recent ' .. (r.service or '') .. ' ' .. (r.label or ''),
+          node = {
+            id = 'home::recent::' .. tostring(i) .. '::' .. tostring(r.target_id),
+            kind = 'recent_entry',
+            service = r.service,
+            target_id = r.target_id,
+            label = r.label,
+            icon = r.icon or '',
+            icon_hl = r.icon_hl or 'AwsExplorerFile',
+            hl = 'AwsExplorerFile',
+            meta = tostring(r.service or ''):upper(),
+            meta_hl = 'AwsExplorerMeta',
+            expandable = false,
+          },
+          depth = 0,
+          parent_id = nil,
+        })
+      end
     end
     return items
   end
@@ -1172,7 +1936,7 @@ local function truncate_display(str, max_w)
   return table.concat(out)
 end
 
-local function pad_display(str, width, align)
+pad_display = function(str, width, align)
   local clipped = truncate_display(str, width)
   local pad = math.max(0, width - vim.fn.strdisplaywidth(clipped))
   if align == 'right' then
@@ -1190,9 +1954,11 @@ local function format_tree_item(item)
   local width = (zoom_mode == 'narrow') and cur_w or math.max(cur_w, target_panel_width())
   local use_cols = col_svc and node.service == col_svc.id and width >= 64
     and node.kind ~= 'loading' and node.kind ~= 'error' and node.kind ~= 'empty'
+  local use_home_cols = (not active_service) and (not profile_mode) and node.kind == 'service_entry' and width >= 64
 
-  if use_cols then
-    local widths = table_picker.compute_widths(col_svc.columns, width - 2)
+  if use_cols or use_home_cols then
+    local active_cols = use_home_cols and HOME_COLUMNS or col_svc.columns
+    local widths = table_picker.compute_widths(active_cols, width - 2)
     local used_w = 0
     if indent ~= '' then
       table.insert(ret, { indent, 'SnacksPickerTree' })
@@ -1219,8 +1985,8 @@ local function format_tree_item(item)
     local name_w = math.max(8, widths[1] - used_w)
     table.insert(ret, { pad_display(node.label or node.name or '', name_w, 'left'), node.hl or 'AwsExplorerFile' })
 
-    for i = 2, #col_svc.columns do
-      local col = col_svc.columns[i]
+    for i = 2, #active_cols do
+      local col = active_cols[i]
       local val, hl = '', col.hl or 'AwsExplorerMeta'
       if col.format then
         val, hl = col.format(node)
@@ -1455,7 +2221,8 @@ end
 
 ---@param service_id string
 ---@param picker? table
-function M.enter_service(service_id, picker)
+---@param focus_node_id? string
+function M.enter_service(service_id, picker, focus_node_id)
   services.load_defaults()
   local svc = services.get(service_id)
   if not svc then
@@ -1473,12 +2240,20 @@ function M.enter_service(service_id, picker)
   expanded[root.id] = true
   if picker_alive(p) then
     sync_mode_keymaps(p)
-    sync_preview_visibility(p)
+    -- Update winbar before preview toggle so layout:update() never restores the stale Services Home winbar.
     apply_picker_chrome(p)
+    sync_preview_visibility(p)
+    vim.schedule(function()
+      if picker_alive(p) then
+        apply_picker_chrome(p)
+      end
+    end)
     if cache[root.id] then
-      refresh_picker_view(p)
+      refresh_picker_view(p, focus_node_id)
     else
-      fetch_node(root, p)
+      fetch_node(root, p, focus_node_id and function()
+        refresh_picker_view(p, focus_node_id)
+      end or nil)
     end
   end
 end
@@ -1497,15 +2272,17 @@ function M.leave_service(picker)
     end
   end
   active_service = nil
+  preview_pref = nil
   search_mode = false
   search_index = nil
   pick_session = nil
   local p = picker or main_picker
   if picker_alive(p) then
     sync_mode_keymaps(p)
-    sync_preview_visibility(p)
     apply_picker_chrome(p)
+    sync_preview_visibility(p)
     refresh_picker_view(p, prev and (prev .. '::root') or nil)
+    warm_home_counts(p)
   end
 end
 
@@ -1530,6 +2307,8 @@ function M.actions.refresh_all(picker)
       expanded[root.id] = true
       fetch_node(root, p)
     end
+  elseif not profile_mode then
+    warm_home_counts(p)
   end
 end
 
@@ -1879,11 +2658,15 @@ function M.open(service_id)
 
     local item = picker:current()
     local node = item and item.node
-    if not node then
+    if not node or node.kind == 'recent_header' then
       return
     end
     if node.kind == 'service_entry' and node.service then
       M.enter_service(node.service, picker)
+      return
+    end
+    if node.kind == 'recent_entry' and node.service then
+      M.enter_service(node.service, picker, node.target_id)
       return
     end
     if node.kind == 'load_more' then
@@ -1893,6 +2676,7 @@ function M.open(service_id)
       end
       return
     end
+    record_recent(node)
     if node.expandable then
       if expanded[node.id] then
         expanded[node.id] = nil
@@ -1955,6 +2739,10 @@ function M.open(service_id)
         return
       end
       local node = ctx.item and ctx.item.node
+      if not active_service and not profile_mode then
+        render_home_preview(node, ctx)
+        return
+      end
       local svc = node and node.service and services.get(node.service) or nil
       if svc and svc.preview_in_pane then
         svc.preview_in_pane(node, ctx, M)
@@ -1974,12 +2762,15 @@ function M.open(service_id)
       active_picker = picker
       tag_panel_buffers(picker)
       sync_mode_keymaps(picker)
-      sync_preview_visibility(picker)
       apply_picker_chrome(picker)
+      sync_preview_visibility(picker)
       vim.schedule(function()
-        sync_mode_keymaps(picker)
-        sync_preview_visibility(picker)
-        apply_picker_chrome(picker)
+        if picker_alive(picker) then
+          sync_mode_keymaps(picker)
+          apply_picker_chrome(picker)
+          sync_preview_visibility(picker)
+          apply_picker_chrome(picker)
+        end
       end)
       if need_initial_fetch and active_service then
         local svc = services.get(active_service)
@@ -1987,6 +2778,8 @@ function M.open(service_id)
           need_initial_fetch = false
           fetch_node(svc.root_node(), picker)
         end
+      elseif not active_service and not profile_mode then
+        warm_home_counts(picker)
       end
     end,
     on_close = function(picker)
@@ -2077,13 +2870,15 @@ function M.open(service_id)
         toggle_preview_height(picker)
       end,
       aws_toggle_preview = function(picker)
-        if profile_mode or not active_service then
+        if profile_mode then
           return
         end
-        local svc = services.get(active_service)
-        if not (svc and svc.preview_in_pane) then
-          dispatch_service('preview')(picker)
-          return
+        if active_service then
+          local svc = services.get(active_service)
+          if not (svc and svc.preview_in_pane) then
+            dispatch_service('preview')(picker)
+            return
+          end
         end
         apply_panel_width(picker)
         local will_show = picker.layout and picker.layout:is_hidden('preview')
@@ -2166,6 +2961,18 @@ function M.open(service_id)
         },
       },
       preview = {
+        wo = {
+          wrap = true,
+          linebreak = true,
+          number = false,
+          relativenumber = false,
+          signcolumn = 'no',
+          foldcolumn = '0',
+          statuscolumn = '',
+          list = false,
+          cursorline = false,
+          scrolloff = 2,
+        },
         keys = {
           ['<C-j>'] = false,
           ['<C-k>'] = false,
@@ -2452,6 +3259,18 @@ function M.pick_local(opts)
           },
         },
         preview = {
+        wo = {
+          wrap = true,
+          linebreak = true,
+          number = false,
+          relativenumber = false,
+          signcolumn = 'no',
+          foldcolumn = '0',
+          statuscolumn = '',
+          list = false,
+          cursorline = false,
+          scrolloff = 2,
+        },
         keys = {
           ['<C-j>'] = false,
           ['<C-k>'] = false,

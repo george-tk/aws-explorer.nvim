@@ -136,10 +136,13 @@ function M.format_header(columns, widths, sort_state, right_hint)
   local parts = {}
   for i, col in ipairs(columns) do
     local label = col.label or col.id
+    local w = widths[i] or 10
     if sort_state and sort_state.id == col.id then
-      label = label .. (sort_state.desc and ' ↓' or ' ↑')
+      local arrow = sort_state.desc and ' ↓' or ' ↑'
+      local clipped = truncate_str(label, math.max(1, w - 2))
+      label = clipped .. arrow
     end
-    table.insert(parts, pad_cell(label, widths[i], col.align))
+    table.insert(parts, pad_cell(label, w, col.align))
   end
   local left = table.concat(parts, string.rep(' ', COL_GAP)):gsub('%%', '%%%%')
   if right_hint and right_hint ~= '' then

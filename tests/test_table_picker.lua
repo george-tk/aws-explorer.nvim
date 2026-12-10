@@ -60,6 +60,14 @@ T['format_header renders sort direction arrow and format_row truncates cleanly']
   assert(hdr:find('Size ↓', 1, true) ~= nil, 'expected active sort arrow in header')
   assert(hdr:find('s:sort', 1, true) ~= nil, 'expected right hint in header')
 
+  -- Sort arrow must survive even when column label is heavily truncated
+  local long_hdr = tp.format_header(
+    { { id = 'name', label = 'Very Long AWS Service Account Name Header That Exceeds Width' } },
+    { 14 },
+    { id = 'name', desc = false }
+  )
+  assert(long_hdr:find(' ↑', 1, true) ~= nil, 'sort arrow must remain visible when label is truncated')
+
   local chunks, text = tp.format_row(
     { name = 'very-long-filename-exceeding-twenty-chars.parquet.gz', size = '14.2 MB' },
     cols,

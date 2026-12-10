@@ -27,10 +27,10 @@ function M.highlight_spans(lines)
     local lnum = idx - 1
     if line:match('^%s*[─%-]+%s*$') then
       table.insert(spans, { line = lnum, start_col = 0, end_col = #line, hl = 'AwsCardMuted' })
-    elseif line:match('^[A-Z][%w%s/%-_]+:%s*$') then
+    elseif line:match('^%s*[A-Z][%w%s/%-_]+:%s*$') then
       -- Section header like `Tags:`, `Inbound Rules:`, `Reason:`
       table.insert(spans, { line = lnum, start_col = 0, end_col = #line, hl = 'AwsCardSection' })
-    elseif line:match('^%s*Keys:') or line:match('^%s*Press ') then
+    elseif line:match('^%s*Keys:') or line:match('^%s*Inside:') or line:match('^%s*Press ') then
       table.insert(spans, { line = lnum, start_col = 0, end_col = #line, hl = 'AwsCardMuted' })
       local pos = 1
       while true do
@@ -51,7 +51,7 @@ function M.highlight_spans(lines)
         pos = e + 1
       end
     else
-      local ks, ke = line:find('^([%w%s/%-%._]+:)')
+      local ks, ke = line:find('^%s*([%w%s/%-%._]+:)')
       if ks and ke then
         table.insert(spans, { line = lnum, start_col = ks - 1, end_col = ke, hl = 'AwsCardKey' })
         local rest = line:sub(ke + 1)
@@ -67,6 +67,27 @@ function M.highlight_spans(lines)
         end
         if hl_val then
           table.insert(spans, { line = lnum, start_col = ke, end_col = #line, hl = hl_val })
+        end
+      else
+        local s_al, e_al = line:find('● ALARM', 1, true)
+        if s_al then
+          table.insert(spans, { line = lnum, start_col = s_al - 1, end_col = e_al, hl = 'AwsCardErr' })
+        end
+        local s_ok, e_ok = line:find('● OK', 1, true)
+        if s_ok then
+          table.insert(spans, { line = lnum, start_col = s_ok - 1, end_col = e_ok, hl = 'AwsCardOk' })
+        end
+        local s_run, e_run = line:find('● running', 1, true)
+        if s_run then
+          table.insert(spans, { line = lnum, start_col = s_run - 1, end_col = e_run, hl = 'AwsCardOk' })
+        end
+        local s_stp, e_stp = line:find('○ stopped', 1, true)
+        if s_stp then
+          table.insert(spans, { line = lnum, start_col = s_stp - 1, end_col = e_stp, hl = 'AwsCardMuted' })
+        end
+        local s_dlq, e_dlq = line:find('DLQ:%d+')
+        if s_dlq then
+          table.insert(spans, { line = lnum, start_col = s_dlq - 1, end_col = e_dlq, hl = 'AwsCardWarn' })
         end
       end
     end
@@ -92,13 +113,21 @@ function M.paint(ctx, title, lines)
         pcall(csvview.disable, pbuf)
       end
     end
+    local padded = {}
+    for _, l in ipairs(lines or {}) do
+      if l == '' or vim.startswith(l, ' ') then
+        table.insert(padded, l)
+      else
+        table.insert(padded, ' ' .. l)
+      end
+    end
     ctx.preview:reset()
     ctx.preview:set_title(title)
-    ctx.preview:set_lines(lines)
+    ctx.preview:set_lines(padded)
     pbuf = ctx.preview.win and ctx.preview.win.buf
     if pbuf and vim.api.nvim_buf_is_valid(pbuf) then
       vim.api.nvim_buf_clear_namespace(pbuf, NS, 0, -1)
-      for _, sp in ipairs(M.highlight_spans(lines)) do
+      for _, sp in ipairs(M.highlight_spans(padded)) do
         pcall(vim.api.nvim_buf_set_extmark, pbuf, NS, sp.line, sp.start_col, {
           end_col = sp.end_col,
           hl_group = sp.hl,

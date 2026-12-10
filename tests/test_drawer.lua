@@ -65,6 +65,15 @@ T['drawer.open lands on Services Home and enters S3 service view cleanly'] = fun
     assert(p ~= nil, 'Snacks picker should open')
     assert(drawer.is_open(), 'drawer.is_open() should be true')
     eq(drawer.active_service(), nil, 'default open lands on Services Home')
+    vim.wait(100, function()
+      return p.layout and not p.layout:is_hidden('preview')
+    end, 10)
+    p:show_preview()
+    local pbuf = p.preview and p.preview.win and p.preview.win.buf
+    if pbuf and vim.api.nvim_buf_is_valid(pbuf) then
+      local plines = table.concat(vim.api.nvim_buf_get_lines(pbuf, 0, -1, false), '\n')
+      assert(plines:find('Bucket', 1, true) ~= nil or plines:find('Loading', 1, true) ~= nil, 'Services Home preview should render highlighted service table')
+    end
 
     local home_items = drawer.build_items()
     assert(#home_items >= 2, 'Services Home should list S3 and SQS')
